@@ -48,12 +48,13 @@ class CommitOnceTests(unittest.IsolatedAsyncioTestCase):
         space = {'logger': SimpleNamespace(info=lambda *a: None, warning=lambda *a: None, debug=lambda *a: None),
                  '_now_ms': lambda: 1, 'time': self.clock, 'Optional': Optional,
                  'np': SimpleNamespace(concatenate=lambda frames: frames),
-                 '_is_trivial_utterance': lambda text: not text, 'stt_carry': None}
+                 '_is_trivial_utterance': lambda text: not text, 'stt_carry': None,
+                 'STT_BACKEND': 'local'}
 
         async def asr(audio):
             return self.asr_text, self.asr_text
         space['_asr_async'] = asr
-        nodes = lift({'_duplicate_commit', '_do_commit', 'force_stop'})
+        nodes = lift({'_duplicate_commit', '_do_commit', '_commit_transcript', 'force_stop'})
         exec(compile(ast.Module(nodes, type_ignores=[]), '<session>', 'exec'), space)
         events = self.events = []
         self.brain = brain = Brain()
@@ -63,6 +64,7 @@ class CommitOnceTests(unittest.IsolatedAsyncioTestCase):
             DUPLICATE_COMMIT_S = 5.0
             _duplicate_commit, _do_commit, force_stop = (space['_duplicate_commit'], space['_do_commit'],
                                                          space['force_stop'])
+            _commit_transcript = space['_commit_transcript']
 
             def __init__(self):
                 self._peer, self.hane = 'test', brain

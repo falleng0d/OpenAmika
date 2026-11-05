@@ -491,6 +491,24 @@ def test_another_model_family_is_asked_plainly_and_each_prompt_is_made_into_chat
     assert processor.templates == 2
 
 
+@pytest.mark.parametrize("source", ["camera", "screen"])
+def test_modal_vision_accepts_both_sources_without_changing_the_worker_call(source):
+    class Image:
+        def save(self, output, *, format, quality):
+            assert format == "JPEG" and quality == 85
+            output.write(b"jpeg")
+
+    def describe(jpeg, prompt):
+        assert jpeg == b"jpeg" and prompt == f"Describe the {source}."
+        return SEEN
+
+    model = vlm.ModalVLM("qwen3-vl-2b")
+    model.worker = types.SimpleNamespace(describe=types.SimpleNamespace(remote=describe))
+    inputs = model.preprocess(Image(), f"Describe the {source}.", source)
+    assert model.generate(inputs) == SEEN
+    assert model.is_loaded
+
+
 class Describer:
     """A stand-in model: preprocess records what it was asked, generate says what it was given."""
 

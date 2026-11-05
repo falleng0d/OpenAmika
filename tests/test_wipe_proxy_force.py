@@ -133,6 +133,7 @@ class TruthfulSessionTests(Gateway):
 
     async def test_playback_acks_still_count_during_a_service_control(self):
         acks, sent, ns = [], [], self.ns
+        ns['TTS_TRANSPORT'] = 'local'
 
         class Link(Connection):
             _connected = True
@@ -145,8 +146,11 @@ class TruthfulSessionTests(Gateway):
 
             def __init__(self, ws):
                 self.ws, self.hane, self.tts = ws, Link(), Link()
-                self._pending_partial = None
+                self._pending_partial = self._pending_commit = None
                 ns['_wipe_in_progress'] = True       # a model switch or a wipe is being applied right now
+
+            def _cancel_remote_commit(self):
+                pass
 
             async def _send(self, event):
                 sent.append(event)
