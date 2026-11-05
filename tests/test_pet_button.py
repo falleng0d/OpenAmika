@@ -1179,6 +1179,10 @@ class Dialog:
 
     def __init__(self, ws):
         self.ws, self.hane, self.tts, self._pending_partial = ws, Link(), Link(), None
+        self._pending_commit = None
+
+    def _cancel_remote_commit(self):
+        pass
 
 
 class Socket:
@@ -1206,8 +1210,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         self.env = {"AMIKA_CHAT_URL": "http://localhost:53010"}
         self.ns = {"asyncio": asyncio, "json": json, "HTTPException": HTTPException, "Request": Ask,
                    "WebSocket": Socket, "DialogSession": Dialog, "_dialog_sessions": set(),
-                   "os": SimpleNamespace(name="nt", getenv=lambda key, default=None: self.env.get(key, default)),
-                   "_wipe_in_progress": False, "_dialog_active": False, "_dialog_owner": None,
+                    "os": SimpleNamespace(name="nt", getenv=lambda key, default=None: self.env.get(key, default)),
+                    "TTS_TRANSPORT": "local",
+                    "_wipe_in_progress": False, "_dialog_active": False, "_dialog_owner": None,
                    "WebSocketDisconnect": type("WebSocketDisconnect", (Exception,), {}),
                    "logger": SimpleNamespace(exception=lambda *a: None)}
         self.window = self.ns["pet_window"] = Window(self.ns)
