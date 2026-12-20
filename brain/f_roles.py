@@ -386,6 +386,8 @@ class RoleManager:
                     if "config" in row:
                         config = row["config"]
                         item.update(model=config["model_id"], provider=config["provider_tag"],
+                                    fallback_providers=[other["provider_tag"]
+                                                        for other in config.get("fallbacks") or ()],
                                     max_tokens=config["max_tokens"], reasoning=config["reasoning"],
                                     price_ceiling_usd_per_million=config["max_price"])
                         if row["transport"] == ALIBABA:

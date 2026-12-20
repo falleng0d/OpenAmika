@@ -262,6 +262,13 @@ her → **Your own Discord user id**, or she cannot tell which of them is you. L
 and channels open to everyone are new there and off until you switch them on ([docs/MESSENGERS.md](docs/MESSENGERS.md)).
 Setup → You & Amika → "Skip what she just said" is new and on; off, she leaves out only her quick line said again
 word for word, as before.
+From v1.1.5 her memory writer on the OpenRouter preset asks Wafer, with three more providers behind it. The one it
+was pinned to stopped serving its model in November 2026, and until this update nothing new reached her long-term
+memory on that preset (her page said "Memory: running degraded"; she talked as before). What you told her in that
+time is kept on disk as waiting memory jobs, and the update does not write it by itself:
+[README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md) ("An endpoint that left OpenRouter") has the request
+that sends them again. If you changed her models on Setup → Brain, the updater says that `config\llm_roles.json` had
+your own changes and keeps your version: that is fine, only a label differs.
 
 ## About her
 

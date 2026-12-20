@@ -299,5 +299,144 @@ class TransportTests(unittest.TestCase):
             make_chat_body(config,messages)
 
 
+def endpoint(tag, name, quantization='fp8', prompt=.3, completion=.9, **more):
+    """A reviewed fallback endpoint as the catalog writes one."""
+    row = {'provider_tag': tag, 'provider_name': name, 'quantization': quantization,
+           'endpoint_context_tokens': 200000, 'endpoint_max_completion_tokens': 65536,
+           'usd_per_million_tokens': {'prompt': prompt, 'completion': completion},
+           'supported_parameters': ['reasoning', 'max_tokens', 'response_format', 'structured_outputs'],
+           'structured_outputs_advertised': True}
+    row.update(more)
+    return row
+
+
+class FallbackRouteTests(unittest.TestCase):
+    """A catalog row may name more reviewed endpoints of its model (fallback_endpoints): they stand behind the pinned
+    one, in their order, and nothing outside the list is ever asked."""
+    MODEL = 'deepseek/deepseek-v4-flash-0731'
+
+    def catalog(self, *fallbacks):
+        catalog = copy.deepcopy(CATALOG)
+        catalog[self.MODEL]['fallback_endpoints'] = list(fallbacks)
+        return catalog
+
+    def complete(self, config, provider):
+        receipts = []
+        data = {'id': 'gen-test', 'model': config['model_id'], 'provider': provider,
+                'usage': {'prompt_tokens': 100, 'completion_tokens': 10, 'cost': .00001},
+                'choices': [{'message': {'content': 'Actual speech'}, 'finish_reason': 'stop'}]}
+        client = OpenRouterClient(HTTP(Response(data=data)), 'fake-not-a-key', lambda request: 'reserved',
+                                  lambda handle, receipt: receipts.append(receipt))
+        try:
+            client.complete(config, MESSAGES)
+        except OpenRouterError:
+            pass
+        return receipts[0]
+
+    def test_the_memory_writer_is_not_left_to_one_provider(self):
+        row = CATALOG['z-ai/glm-5.3']
+        rows = [row] + row['fallback_endpoints']
+        config = role_config(CATALOG, 'z-ai/glm-5.3', 'memory_write')
+        route = make_chat_body(config, MESSAGES, stream=False)['provider']
+        self.assertEqual(route['only'], [r['provider_tag'] for r in rows])
+        self.assertEqual(route['order'], route['only'])
+        self.assertFalse(route['allow_fallbacks'])            # OpenRouter may not leave the reviewed list
+        self.assertTrue(route['require_parameters'])
+        providers = [tag.split('/')[0] for tag in route['only']]
+        self.assertEqual(len(set(providers)), len(providers), 'each endpoint at another provider')
+        self.assertGreaterEqual(len(providers), 3)
+        self.assertNotIn('baidu/fp8', route['only'])         # it left OpenRouter in November 2026
+        self.assertTrue(all(r['structured_outputs_advertised'] for r in rows))
+        for part in ('prompt', 'completion'):
+            self.assertEqual(route['max_price'][part], max(r['usd_per_million_tokens'][part] for r in rows))
+        self.assertEqual(route['quantizations'], list(dict.fromkeys(r['quantization'] for r in rows)))
+
+    def test_a_row_without_fallbacks_is_pinned_to_its_one_endpoint(self):
+        config = role_config(CATALOG, self.MODEL, 'surface')
+        self.assertEqual(config['fallbacks'], [])
+        route = make_chat_body(config, MESSAGES)['provider']
+        self.assertEqual((route['only'], route['order'], route['quantizations']), (['deepinfra/fp8'], ['deepinfra/fp8'], ['fp8']))
+
+    def test_fallbacks_stand_behind_the_pinned_endpoint_in_their_order(self):
+        catalog = self.catalog(endpoint('second/fp4', 'Second', 'fp4', prompt=.5, completion=2.5, endpoint_context_tokens=64000),
+                               endpoint('third/fp8', 'Third', prompt=.02, completion=.05,
+                                        usd_per_million_tokens={'prompt': .02, 'completion': .05, 'input_cache_write': .9}))
+        alone = role_config(CATALOG, self.MODEL, 'surface')
+        config = role_config(catalog, self.MODEL, 'surface')
+        route = make_chat_body(config, MESSAGES)['provider']
+        self.assertEqual(route['only'], ['deepinfra/fp8', 'second/fp4', 'third/fp8'])
+        self.assertEqual(route['order'], route['only'])
+        self.assertEqual(route['quantizations'], ['fp8', 'fp4'])
+        self.assertFalse(route['allow_fallbacks'])
+        # one request may be answered by any of them: the ceiling and the reservation are the dearest's
+        self.assertEqual((route['max_price']['prompt'], route['max_price']['completion']), (.5, 2.5))
+        self.assertEqual(config['reservation_input_rate'], .9)                    # the third's cache-write price
+        self.assertEqual(config['endpoint_context_tokens'], 64000)                # the smallest context of the three
+        self.assertEqual(config['provider_tag'], 'deepinfra/fp8')                 # receipts still name the pinned one
+        body = make_chat_body(config, MESSAGES)
+        self.assertGreater(estimate_reservation(config, body), estimate_reservation(alone, make_chat_body(alone, MESSAGES)))
+        self.assertEqual(alone['max_price']['prompt'], CATALOG[self.MODEL]['usd_per_million_tokens']['prompt'])
+
+    def test_an_endpoint_of_unknown_quantization_leaves_the_filter_to_the_tags(self):
+        config = role_config(self.catalog(endpoint('second', 'Second', 'unknown')), self.MODEL, 'surface')
+        route = make_chat_body(config, MESSAGES)['provider']
+        self.assertEqual(route['only'], ['deepinfra/fp8', 'second'])
+        self.assertNotIn('quantizations', route)              # the filter would leave the second endpoint out
+
+    def test_a_fallback_that_cannot_serve_the_role_is_left_out_of_its_route(self):
+        catalog = self.catalog(
+            endpoint('noschema/fp8', 'No Schema', structured_outputs_advertised=False),
+            endpoint('nothinking/fp8', 'No Thinking', supported_parameters=['max_tokens', 'response_format', 'structured_outputs']),
+            endpoint('short/fp8', 'Short', endpoint_max_completion_tokens=512),
+            endpoint('fine/fp8', 'Fine'))
+        tags = lambda role, **kw: [f['provider_tag'] for f in role_config(catalog, self.MODEL, role, **kw)['fallbacks']]
+        # the row sends a thinking control (off for these roles): an endpoint without it cannot take the request
+        self.assertEqual(tags('surface'), ['noschema/fp8', 'fine/fp8'])           # 1024 tokens are too many for "short"
+        self.assertEqual(tags('surface', max_tokens=256), ['noschema/fp8', 'short/fp8', 'fine/fp8'])
+        self.assertEqual(tags('memory_write', max_tokens=256), ['short/fp8', 'fine/fp8'])     # the strict schema is needed
+        plain = copy.deepcopy(CATALOG)                        # a model that is sent no thinking control at all
+        plain['qwen/qwen3-235b-a22b-2507']['fallback_endpoints'] = [
+            endpoint('nothinking/fp8', 'No Thinking', supported_parameters=['max_tokens'])]
+        config = role_config(plain, 'qwen/qwen3-235b-a22b-2507', 'surface')
+        self.assertEqual([f['provider_tag'] for f in config['fallbacks']], ['nothinking/fp8'])
+        # an endpoint left out does not lift the ceiling either
+        dear = self.catalog(endpoint('noschema/fp8', 'No Schema', prompt=9., completion=9., structured_outputs_advertised=False))
+        self.assertEqual(role_config(dear, self.MODEL, 'memory_write')['max_price']['prompt'],
+                         CATALOG[self.MODEL]['usd_per_million_tokens']['prompt'])
+        self.assertEqual(role_config(dear, self.MODEL, 'surface')['max_price']['prompt'], 9.)
+
+    def test_an_answer_from_a_fallback_is_accepted_and_one_from_elsewhere_still_fails_closed(self):
+        config = role_config(self.catalog(endpoint('second/fp4', 'Second Cloud', 'fp4')), self.MODEL, 'surface')
+        for provider in ('DeepInfra', 'Second Cloud', 'second'):
+            receipt = self.complete(config, provider)
+            self.assertEqual((receipt['status'], receipt['issues'], receipt['actual_provider']), ('complete', [], provider))
+            self.assertEqual(receipt['requested_provider_tag'], 'deepinfra/fp8')
+        receipt = self.complete(config, 'Unapproved Provider')
+        self.assertEqual(receipt['status'], 'unknown')
+        self.assertIn('provider_mismatch', receipt['issues'])
+        self.assertEqual(receipt['cost_usd'], .00001)         # its charge is still accounted
+        # without the fallback in the catalog, the same provider is a stranger
+        self.assertIn('provider_mismatch', self.complete(role_config(CATALOG, self.MODEL, 'surface'), 'Second Cloud')['issues'])
+
+    def test_a_charge_at_the_dearest_endpoints_price_is_within_the_reservation(self):
+        config = role_config(self.catalog(endpoint('second/fp4', 'Second', 'fp4', prompt=6., completion=30.)), self.MODEL, 'surface')
+        body = make_chat_body(config, MESSAGES)
+        charge = (2000 * 6. + body['max_tokens'] * 30.) / 1e6       # a long prompt and a full answer at the second's price
+        self.assertGreater(estimate_reservation(config, body), charge)
+        alone = role_config(CATALOG, self.MODEL, 'surface')
+        self.assertLess(estimate_reservation(alone, make_chat_body(alone, MESSAGES)), charge)
+
+    def test_a_broken_fallback_list_is_refused_when_the_route_is_built(self):
+        good = endpoint('second/fp4', 'Second')
+        for broken in ('second/fp4', {'second/fp4': good}, [good, 'third'], [good, dict(good)],
+                       [endpoint('deepinfra/fp8', 'The pinned one again')], [endpoint('', 'No tag')],
+                       [endpoint('free/fp8', 'Free', completion=0)],
+                       [{k: v for k, v in good.items() if k != 'usd_per_million_tokens'}]):
+            catalog = copy.deepcopy(CATALOG)
+            catalog[self.MODEL]['fallback_endpoints'] = broken
+            with self.assertRaises(ValueError, msg=repr(broken)[:80]):
+                role_config(catalog, self.MODEL, 'surface')
+
+
 if __name__ == '__main__':
     unittest.main()

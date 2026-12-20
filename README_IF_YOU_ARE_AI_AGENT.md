@@ -660,11 +660,28 @@ list (`/api/v1/models`) once, then at most every 30 minutes when a page asks: `G
 OpenRouter no longer offers …`), red in the health light, and Setup → Brain offers "Switch back to the OpenRouter
 preset" (`POST /api/build_f/preset {"provider": "openrouter"}`). Offline, `checked` is false and nothing is called gone.
 
+**An endpoint that left OpenRouter while its model stayed.** Each OpenRouter role asks one reviewed endpoint of its
+model (`provider_tag` of its row in `config/openrouter_models.json`: `provider.only` and `order`, `allow_fallbacks`
+false, a price ceiling), and the model list above does not see that endpoint leave: the request then answers HTTP 404
+`No allowed providers are available for the selected model`. That stopped every memory write in November 2026, when
+Baidu's endpoint of `z-ai/glm-5.3` left (her page: "Memory: running degraded", `blocked_jobs` in
+`GET /api/build_f/status`). A catalog row can therefore name more reviewed endpoints of the same model,
+`fallback_endpoints`, each an endpoint row of its own (tag, provider name, quantization, prices, limits,
+`supported_parameters`, `structured_outputs_advertised`). `f_openrouter.role_config` takes those that can serve the
+role's request (the strict schema of a memory write, the thinking control when one is sent, the output limit); the
+route names the pinned endpoint and then them, in their order, and OpenRouter may not leave that list; the price
+ceiling and the reservation are the dearest's, the receipt carries the actual charge, and an answer from any of them
+is accepted (`route_endpoints`; any other provider still fails closed as `provider_mismatch`). The memory writer's
+row has three (Wafer, then Decart, CoreWeave and DeepInfra: each answered her writer's request with valid facts on
+2026-12-20 UTC, also with the first endpoint gone); the other rows have none. `GET /api/build_f/models` shows them as
+`fallback_providers`. Memory jobs that such a 404 blocked stay on disk, and `POST /api/build_f/memory/requeue`
+(action `requeue-memory`) sends them again.
+
 **A reply that fails** puts the provider's first line in the chat log, for example `OpenRouter (HTTP 402):
 Insufficient credits … — OpenRouter is prepaid: add a few dollars at https://openrouter.ai/settings/credits, then talk
-to her again` (hints for 401, 402, 403, 404 "no endpoints", 429). The transport attaches it to the exception as
-`provider_detail` (`f_openrouter.describe_error`); the exception's type and message are unchanged, because memory jobs
-classify failures by them (`f_memory.TRANSIENT_ERROR`, `REJECTED_REQUEST`).
+to her again` (hints for 401, 402, 403, 404 "no endpoints" or "no allowed providers", 429). The transport attaches
+it to the exception as `provider_detail` (`f_openrouter.describe_error`); the exception's type and message are
+unchanged, because memory jobs classify failures by them (`f_memory.TRANSIENT_ERROR`, `REJECTED_REQUEST`).
 
 **Another server (OpenAI-compatible).** Any server with `GET {base}/models` and `POST {base}/chat/completions`:
 vLLM, llama.cpp's server, LM Studio, or a hosted API. It is the route for models Ollama does not load (NVIDIA's NVFP4
@@ -1957,9 +1974,9 @@ envs/brain/bin/python -m pip install -r requirements-dev.txt
 envs/brain/bin/python -B -m pytest tests -k "not live" -p no:cacheprovider -q
 ```
 
-2,571 offline tests (pytest's own count with `-k "not live"`, 2026-12-19, on a Windows install without MekaHime's
-archived corpora: 2,447 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
-the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 2,034 passed and 537
+2,580 offline tests (pytest's own count with `-k "not live"`, 2026-12-19, on a Windows install without MekaHime's
+archived corpora: 2,456 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
+the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 2,043 passed and 537
 skipped; 95 of the skips are tests that only run on Linux, and one runs only where pywebview is installed, as
 in linux-check's `pet` job; 131 subtests): the output contract and both streaming parsers (parity), prompt
 assembly, memory, the usage

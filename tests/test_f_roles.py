@@ -11,6 +11,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'payload'))
 from f_memory import MemoryRuntime
+from f_openrouter import load_catalog
 from f_roles import install_roles, ROLES, NATIVE_KEYS
 from f_usage import UsageMeter
 from test_f_openrouter import Response
@@ -85,6 +86,15 @@ class RoleTests(unittest.TestCase):
         self.assertEqual(self.g['DEFAULT_DEEP_MODEL'],'or:deep')
         self.assertEqual(self.g['DEFAULT_THINKING_MODEL'],'or:reflection')
         self.assertEqual(set(manager.get()['options']),set(ROLES))
+
+    def test_the_model_list_names_the_endpoints_behind_the_pinned_one(self):
+        self.document['options']['memory_write'].append({'key': 'or:writer', 'model_id': 'z-ai/glm-5.3', 'name': 'Writer'})
+        self.save()
+        listed = {item['key']: item for item in self.install().get()['options']['memory_write']}
+        row = load_catalog(ROOT/'config/openrouter_models.json')['z-ai/glm-5.3']
+        self.assertEqual(listed['or:writer']['provider'], row['provider_tag'])
+        self.assertEqual(listed['or:writer']['fallback_providers'], [r['provider_tag'] for r in row['fallback_endpoints']])
+        self.assertEqual(listed['or:memory_write']['fallback_providers'], [])
 
     def test_selection_is_whitelisted_atomic_and_persistent(self):
         manager=self.install()

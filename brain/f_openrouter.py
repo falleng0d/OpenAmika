@@ -82,7 +82,8 @@ def provider_detail(name, status, error):
         code if isinstance(code, int) and not isinstance(code, bool) else None)
     line = first_line(message) or "no reason given"
     hint = PROVIDER_HINTS.get(status)
-    if status == 404 and re.search(r"no endpoints|not a valid model|model.*(not found|does not exist)", line, re.I):
+    gone = r"no endpoints|no allowed providers|not a valid model|model.*(not found|does not exist)"
+    if status == 404 and re.search(gone, line, re.I):
         hint = NO_ENDPOINT_HINT
     return f"{name}{f' (HTTP {status})' if status else ''}: {line}" + (f" — {hint}" if hint else "")
 
@@ -189,6 +190,32 @@ def _endpoint_config(row):
             "snapshot_time": row.get("endpoint_snapshot_time_utc")}
 
 
+# What a route keeps of an endpoint that may answer in the pinned one's place.
+FALLBACK_KEYS = ("provider_tag", "provider_name", "quantization", "max_price", "reservation_input_rate",
+                 "endpoint_context_tokens", "endpoint_max_completion_tokens", "snapshot_time")
+
+
+def _fallback_configs(row):
+    """The reviewed endpoints of the same model that may answer when the pinned one cannot (it left OpenRouter, it
+    is down, its price rose over the ceiling), in the order to try them: the row's ``fallback_endpoints``, each an
+    endpoint row of its own (provider_tag, provider_name, quantization, prices, limits, supported_parameters).
+    Still no silent discovery: only endpoints written into the catalog are ever asked."""
+    rows = row.get("fallback_endpoints", [])
+    if not isinstance(rows, list) or not all(isinstance(item, dict) for item in rows):
+        raise ValueError("fallback_endpoints must be a list of endpoint rows")
+    seen, result = {row.get("provider_tag")}, []
+    for item in rows:
+        config = _endpoint_config({**item, "model_id": row.get("model_id"),
+                                   "canonical_slug": row.get("canonical_slug", row.get("model_id"))})
+        if config["provider_tag"] in seen:
+            raise ValueError("Each fallback endpoint needs a provider tag of its own")
+        if config["max_price"]["completion"] <= 0:
+            raise ValueError("A fallback endpoint's completion price must be explicitly positive")
+        seen.add(config["provider_tag"])
+        result.append(config)
+    return result
+
+
 def role_config(catalog, model_id, role, max_tokens=None, *, reasoning_enabled=None):
     """Choose conservative per-role parameters from a reviewed endpoint row.
 
@@ -242,11 +269,38 @@ def role_config(catalog, model_id, role, max_tokens=None, *, reasoning_enabled=N
         raise ValueError("The selected endpoint does not advertise strict structured output")
     config.update(role=role, max_tokens=limit, reasoning=reasoning,
                   mandatory_reasoning=mandatory, reasoning_enabled=enabled)
+    # The endpoints that may answer in the pinned one's place: only those that can serve this role's request (the
+    # strict schema of a memory write, the thinking control when one is sent, the output limit).
+    config["fallbacks"] = [
+        {key: copy.deepcopy(other[key]) for key in FALLBACK_KEYS} for other in _fallback_configs(row)
+        if (role != "memory_write" or other["structured_outputs_advertised"])
+        and (reasoning is None or "reasoning" in other["supported_parameters"])
+        and not (other["endpoint_max_completion_tokens"] and limit > other["endpoint_max_completion_tokens"])]
+    for other in config["fallbacks"]:
+        # Any of them may answer one request: the price ceiling and the reservation are the dearest's, the context
+        # the smallest's. The receipt still carries OpenRouter's actual charge.
+        for part in ("prompt", "completion", "request"):
+            config["max_price"][part] = max(config["max_price"][part], other["max_price"][part])
+        config["reservation_input_rate"] = max(config["reservation_input_rate"], other["reservation_input_rate"])
+        if other["endpoint_context_tokens"]:
+            context = other["endpoint_context_tokens"]
+            config["endpoint_context_tokens"] = min(config["endpoint_context_tokens"] or context, context)
     return config
 
 
+def route_endpoints(config):
+    """(provider_tag, provider_name, quantization) of every endpoint a request with this config may be answered by:
+    the pinned one first, then its fallbacks in the order to try them."""
+    return [(endpoint["provider_tag"], endpoint.get("provider_name") or endpoint["provider_tag"],
+             endpoint.get("quantization")) for endpoint in [config, *(config.get("fallbacks") or ())]]
+
+
 def _routing(config):
-    route = {"only": [config["provider_tag"]], "order": [config["provider_tag"]],
+    # The pinned endpoint, then its reviewed fallbacks in their order, and nothing else: OpenRouter tries them one
+    # after the other and may not leave the list (allow_fallbacks false).
+    endpoints = route_endpoints(config)
+    tags = [tag for tag, _name, _quantization in endpoints]
+    route = {"only": tags, "order": list(tags),
              "allow_fallbacks": False, "require_parameters": True,
              "max_price": copy.deepcopy(config["max_price"])}
     if config.get("role") == "embedding":
@@ -254,8 +308,11 @@ def _routing(config):
         # dimensions/encoding_format are native embedding API fields, verified
         # by output shape below rather than chat-parameter provider filtering.
         route.pop("require_parameters")
-    if config.get("quantization") not in (None, "", "unknown"):
-        route["quantizations"] = [config["quantization"]]
+    # The quantization filter names every listed endpoint's; one of unknown quantization would be filtered out by
+    # it, so the filter is left to the tags then (each tag names one endpoint).
+    quantizations = [quantization for _tag, _name, quantization in endpoints]
+    if all(quantization not in (None, "", "unknown") for quantization in quantizations):
+        route["quantizations"] = list(dict.fromkeys(quantizations))
     return route
 
 
@@ -451,8 +508,9 @@ class OpenRouterClient:
             if "model_mismatch" not in receipt["issues"]:
                 receipt["issues"].append("model_mismatch")
         provider = receipt["actual_provider"]
-        known = {_identity(config["provider_name"]), _identity(config["provider_tag"]),
-                 _identity(config["provider_tag"].split("/")[0])}
+        known = set()
+        for tag, name, _quantization in route_endpoints(config):      # the pinned endpoint or one of its fallbacks
+            known.update((_identity(name), _identity(tag), _identity(tag.split("/")[0])))
         if provider and _identity(provider) not in known and "provider_mismatch" not in receipt["issues"]:
             receipt["issues"].append("provider_mismatch")
 

@@ -612,23 +612,23 @@
       ],
       "priority": "primary",
       "recommendation_status": "untested on Amika; research hypothesis",
-      "provider_name": "Baidu",
-      "provider_tag": "baidu/fp8",
-      "quantization": "fp8",
+      "provider_name": "Wafer",
+      "provider_tag": "wafer/us",
+      "quantization": "fp4",
       "endpoint_context_tokens": 1048576,
-      "endpoint_max_completion_tokens": 131072,
+      "endpoint_max_completion_tokens": 943718,
       "usd_per_million_tokens": {
-        "prompt": 1.4,
-        "completion": 4.4,
-        "input_cache_read": 0.26
+        "prompt": 0.0699,
+        "completion": 1.4,
+        "input_cache_read": 0.0689
       },
       "discount_fraction": 0.0,
       "discount_percent": 0.0,
       "pricing_tiers": [],
       "pricing_per_token_raw": {
-        "prompt": "0.0000014",
-        "completion": "0.0000044",
-        "input_cache_read": "0.00000026",
+        "prompt": "0.0000000699",
+        "completion": "0.0000014",
+        "input_cache_read": "0.0000000689",
         "discount": 0
       },
       "reasoning_catalog_metadata": {
@@ -647,19 +647,158 @@
         "include_reasoning",
         "temperature",
         "top_p",
-        "max_tokens",
+        "top_k",
+        "min_p",
         "frequency_penalty",
         "presence_penalty",
         "repetition_penalty",
         "stop",
+        "seed",
+        "max_tokens",
+        "logit_bias",
         "response_format",
         "structured_outputs",
         "tools",
         "tool_choice",
+        "logprobs",
+        "top_logprobs",
         "reasoning_effort"
       ],
       "structured_outputs_advertised": true,
       "json_mode_advertised": true,
+      "fallback_endpoints": [
+        {
+          "provider_name": "Decart",
+          "provider_tag": "decart/fp4",
+          "quantization": "fp4",
+          "endpoint_context_tokens": 1048576,
+          "endpoint_max_completion_tokens": 943718,
+          "usd_per_million_tokens": {
+            "prompt": 0.56,
+            "completion": 1.78,
+            "input_cache_read": 0.1
+          },
+          "pricing_tiers": [],
+          "pricing_per_token_raw": {
+            "prompt": "0.00000056",
+            "completion": "0.00000178",
+            "input_cache_read": "0.0000001",
+            "discount": 0
+          },
+          "supported_parameters": [
+            "reasoning",
+            "include_reasoning",
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "frequency_penalty",
+            "presence_penalty",
+            "repetition_penalty",
+            "stop",
+            "seed",
+            "max_tokens",
+            "response_format",
+            "structured_outputs",
+            "tools",
+            "tool_choice",
+            "strict_tool_schemas",
+            "reasoning_effort"
+          ],
+          "structured_outputs_advertised": true,
+          "json_mode_advertised": true,
+          "endpoint_snapshot_time_utc": "2026-12-20T04:41:15+00:00",
+          "checked": "2026-12-20: answered the memory writer's own request (her writer prompt, the strict json_schema, low thinking) with facts her parser accepted, 3 of 3"
+        },
+        {
+          "provider_name": "CoreWeave",
+          "provider_tag": "coreweave/nvfp4",
+          "quantization": "nvfp4",
+          "endpoint_context_tokens": 1048576,
+          "endpoint_max_completion_tokens": 943718,
+          "usd_per_million_tokens": {
+            "prompt": 0.75,
+            "completion": 3.0,
+            "input_cache_read": 0.19
+          },
+          "pricing_tiers": [],
+          "pricing_per_token_raw": {
+            "prompt": "0.00000075",
+            "completion": "0.000003",
+            "input_cache_read": "0.00000019",
+            "discount": 0
+          },
+          "supported_parameters": [
+            "reasoning",
+            "include_reasoning",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "top_k",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "stop",
+            "seed",
+            "response_format",
+            "structured_outputs",
+            "tools",
+            "tool_choice",
+            "logprobs",
+            "top_logprobs",
+            "strict_tool_schemas",
+            "reasoning_effort"
+          ],
+          "structured_outputs_advertised": true,
+          "json_mode_advertised": true,
+          "endpoint_snapshot_time_utc": "2026-12-20T04:41:15+00:00",
+          "checked": "2026-12-20: answered the memory writer's own request (her writer prompt, the strict json_schema, low thinking) with facts her parser accepted, 3 of 3"
+        },
+        {
+          "provider_name": "DeepInfra",
+          "provider_tag": "deepinfra/fp4",
+          "quantization": "fp4",
+          "endpoint_context_tokens": 1048576,
+          "endpoint_max_completion_tokens": 131072,
+          "usd_per_million_tokens": {
+            "prompt": 0.5625,
+            "completion": 2.5,
+            "input_cache_read": 0.125
+          },
+          "pricing_tiers": [],
+          "pricing_per_token_raw": {
+            "prompt": "0.0000005625",
+            "completion": "0.0000025",
+            "input_cache_read": "0.000000125",
+            "discount": 0.375
+          },
+          "supported_parameters": [
+            "reasoning",
+            "include_reasoning",
+            "max_tokens",
+            "temperature",
+            "top_p",
+            "stop",
+            "frequency_penalty",
+            "presence_penalty",
+            "repetition_penalty",
+            "top_k",
+            "seed",
+            "min_p",
+            "logit_bias",
+            "response_format",
+            "structured_outputs",
+            "tools",
+            "tool_choice",
+            "strict_tool_schemas",
+            "reasoning_effort"
+          ],
+          "structured_outputs_advertised": true,
+          "json_mode_advertised": true,
+          "endpoint_snapshot_time_utc": "2026-12-20T04:41:15+00:00",
+          "checked": "2026-12-20: answered the memory writer's own request (her writer prompt, the strict json_schema, low thinking) with facts her parser accepted, 3 of 3"
+        }
+      ],
       "size_verified_description": "753B serialized weights; active count not independently verified",
       "size_source": "https://huggingface.co/zai-org/GLM-5.3",
       "caveat_and_role_rationale": "Higher-quality deep candidate to test; no Sonnet-equivalence claim. Thinking mandatory; low/high/max; 72.9% price promotion.",
@@ -670,9 +809,9 @@
         "https://huggingface.co/zai-org/GLM-5.3"
       ],
       "endpoint_evidence_file": "endpoints\\z-ai__glm-5.3.json",
-      "endpoint_snapshot_time_utc": "2026-09-26T08:07:40.670491+00:00",
+      "endpoint_snapshot_time_utc": "2026-12-01T11:59:16.108078+00:00",
       "endpoint_evidence_sha256": "0c52f316624bfb0f0cf813bedfa4d479dfafbc4d70271f476da9d0965b27220c",
-      "price_refreshed_at_utc": "2026-09-28T02:37:51.012736+00:00",
+      "price_refreshed_at_utc": "2026-12-01T11:59:16.108078+00:00",
       "price_history": [
         {
           "until": "2026-09-28T02:37:51.012736+00:00",
@@ -682,6 +821,16 @@
             "input_cache_read": 0.07046
           },
           "note": "snapshot price before refresh_catalog_prices.py"
+        },
+        {
+          "until": "2026-12-01T11:59:16.108078+00:00",
+          "provider_tag": "baidu/fp8",
+          "usd_per_million_tokens": {
+            "prompt": 1.4,
+            "completion": 4.4,
+            "input_cache_read": 0.26
+          },
+          "note": "Baidu fp8 endpoint, the only one this row was pinned to. Baidu stopped serving z-ai/glm-5.3 on OpenRouter in November 2026: HTTP 429 from about 2026-11-10, then HTTP 404 (no allowed providers) from 2026-11-24, on every memory write."
         }
       ]
     },
@@ -2267,6 +2416,30 @@
         "z-ai/glm-5.3"
       ],
       "reason": "live endpoint price differs from the snapshot; ceiling refreshed"
+    },
+    {
+      "at": "2026-12-20T04:55:00+00:00",
+      "by": "catalog review of 2026-12-19",
+      "changed": [
+        {
+          "model_id": "z-ai/glm-5.3",
+          "provider_tag": "wafer/us",
+          "rates": {
+            "prompt": 0.0699,
+            "completion": 1.4,
+            "input_cache_read": 0.0689
+          },
+          "max_out": 943718,
+          "structured_outputs": true,
+          "quant": "fp4",
+          "fallback_endpoints": [
+            "decart/fp4",
+            "coreweave/nvfp4",
+            "deepinfra/fp4"
+          ]
+        }
+      ],
+      "reason": "baidu/fp8 no longer serves z-ai/glm-5.3 on OpenRouter (HTTP 404 'No allowed providers are available'): the memory writer failed on every call and nothing reached long-term memory. Re-pinned to wafer/us, the cheapest endpoint of the same model that passed the writer's strict json_schema call, and three more reviewed endpoints of the same model at other providers stand behind it as fallback_endpoints (tried in that order, nothing outside the list), so that one provider leaving cannot stop memory writes again. All four answered the writer's request with valid facts on 2026-12-20 UTC. endpoint_evidence_* of this row still describe the 2026-09-26 Baidu snapshot."
     }
   ]
 }

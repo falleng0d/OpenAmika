@@ -73,6 +73,10 @@ def test_no_credits_says_openrouter_is_prepaid():
 def test_a_model_gone_from_openrouter_points_at_the_preset():
     line = provider_detail("OpenRouter", 404, {"message": "No endpoints found for qwen/qwen3-235b-a22b."})
     assert "Switch back to the OpenRouter preset" in line
+    # what OpenRouter says when the endpoints a request names have all left (the memory writer's, November 2026)
+    gone = provider_detail("OpenRouter", 404, {"message": "No allowed providers are available for the selected model."})
+    assert "Switch back to the OpenRouter preset" in gone
+    assert "preset" not in provider_detail("OpenRouter", 404, {"message": "Not found."})
     assert "paste a new one" in provider_detail("OpenRouter", 401, {"message": "User not found."})
 
 
