@@ -176,6 +176,8 @@
         <code>/ws/vlm_feed</code>, describes frames continuously (gated by a scene-change diff), and the
         gateway suffixes each of your turns with <code>（你在视频中看到：…）</code> while the description is
         fresh (&le;3 s). Her own latest line is fed back as prompt context, language-matched.
+        A screen shared from the Use page goes the same way under its own name, with its own description and
+        suffix <code>（你在对方共享的屏幕上看到：…）</code>, apart from the camera's.
         Configure in <code>settings.json → vision</code>: <code>qwen3-vl-2b</code> (~4.3 GB VRAM, zh/en/ja — default) ·
         <code>qwen3-vl-4b</code> (~9 GB, sharper) · <code>qwen2.5-vl-3b</code> · <code>smolvlm2-2.2b</code> /
         <code>-500m</code> (EN, tiny). Model changes apply on relaunch.

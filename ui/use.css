@@ -153,6 +153,7 @@ html:has(body.use-page) { background: #0e0a12; }
 .u-lock-hint.show { opacity: 1; transform: translate(-50%, 0); }
 .u-rec { width: 6px; height: 6px; border-radius: 50%; background: var(--u-live); box-shadow: 0 0 8px var(--u-live); flex: none; }
 .u-cam-badge { position: absolute; left: 12px; top: 60px; z-index: 4; }
+.u-screen-badge { position: absolute; right: 12px; top: 60px; z-index: 4; }
 
 /* your camera preview: drag to move, tap for Hide; hidden it shrinks to a pill you tap to bring back */
 .u-pip {
@@ -209,7 +210,7 @@ html:has(body.use-page) { background: #0e0a12; }
   content: ""; position: absolute; inset: -4px; border-radius: inherit; border: 2px solid var(--u-live);
   opacity: var(--lvl, 0); transform: scale(calc(1 + var(--lvl, 0) * .18)); transition: transform .08s, opacity .08s;
 }
-.u-dbtn.u-cam[aria-pressed="true"] { background: var(--u-live-soft); color: var(--u-live); border-color: rgba(255, 125, 147, .5); }
+.u-dbtn.u-cam[aria-pressed="true"], .u-dbtn.u-screen[aria-pressed="true"] { background: var(--u-live-soft); color: var(--u-live); border-color: rgba(255, 125, 147, .5); }
 .u-dbtn.u-flip { width: 40px; height: 40px; }
 .u-dock form { flex: 1; min-width: 0; display: flex; gap: 6px; margin: 0; }
 .u-dock input[type="text"] {
@@ -314,7 +315,7 @@ html.pet .u-avatar-loading {
 }
 html.pet .u-vignette, html.pet .u-stage-cam, html.pet .u-top, html.pet .u-dock,
 html.pet .u-panel, html.pet .u-menu, html.pet .u-drawer, html.pet .u-pip,
-html.pet .u-lock-hint, html.pet .u-cam-badge { display: none !important; }
+html.pet .u-lock-hint, html.pet .u-cam-badge, html.pet .u-screen-badge { display: none !important; }
 html.pet .u-stage:hover .pet-bar {
   background: rgba(20, 9, 26, .62); border-color: rgba(216, 180, 226, .22);
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);

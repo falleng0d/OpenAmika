@@ -90,10 +90,14 @@
         ? add(s.model_loaded ? "ok" : "warn", "VLM service",
               `${s.model || "?"} · ${s.model_loaded ? "model loaded" : "loading…"} · feed ${s.feed_connected ? "connected" : "waiting"} · ${s.frames_seen || 0} frames`)
         : add("err", "VLM service", `unreachable at ${v.url} — check logs/vision.log`));
-      fresh.push(add(v.camera_clients ? "ok" : "warn", "Camera feed",
-        v.camera_clients ? `${v.camera_clients} camera client(s) streaming` : "no camera — press the camera button on the Use page"));
-      fresh.push(add(v.description ? "ok" : "warn", "She sees",
-        v.description || (v.last_description ? `(stale) ${v.last_description}` : "nothing described yet")));
+      // her two sources: the camera, and a screen shared from the Use page
+      const feeds = [v.camera_clients ? `${v.camera_clients} camera client(s) streaming` : "",
+                     v.screen_clients ? `${v.screen_clients} shared screen(s)` : ""].filter(Boolean);
+      fresh.push(add(feeds.length ? "ok" : "warn", "Camera feed",
+        feeds.join(" · ") || "no camera and no shared screen — press the camera or the Share screen button on the Use page"));
+      const sees = [v.description, v.screen_description ? `on the shared screen: ${v.screen_description}` : ""].filter(Boolean);
+      fresh.push(add(sees.length ? "ok" : "warn", "She sees",
+        sees.join(" · ") || (v.last_description ? `(stale) ${v.last_description}` : "nothing described yet")));
       rows.replaceChildren(...fresh);
     } catch (error) {
       rows.replaceChildren(add("err", "Vision", String(error.message || error)));

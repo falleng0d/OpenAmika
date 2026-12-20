@@ -2210,19 +2210,108 @@ async def stage_background_upload(request: Request, file: UploadFile = File(...)
 # spoken line as context); the gateway polls its /api/latest and, while the
 # description is fresh, suffixes committed user turns with a language-matched
 # "(you can see: …)" — the same consumption contract as the original stack.
+#
+# She has two things to look at (VISION_SOURCES): the camera, and a screen the person shares from the Use page
+# (/ws/camera?source=screen). They stay apart all the way. A screen frame goes to the feed with
+# {"type":"frame","source":"screen"} right before it (a frame without that is the camera's, as it always was), the
+# vision service keeps a description of each (/api/latest: "description" the camera's, "screen" the screen's), each
+# has its own eye here (_Eye), and a turn says which is which. The first frame of a source that just came on, or
+# whose pictures come back after a gap, says so ("first": true, for the camera too): the vision service then forgets
+# what it saw there before and describes that frame whatever it shows, so a new share never comes with the
+# description of the one before. A subscriber gets a screen's frames only when it asked for them
+# (/ws/vlm_feed?sources=camera,screen, as vision/vlm_service.py does): one built to the older contract would take
+# them for the camera's.
 
 VLM_URL = os.getenv("AMIKA_VLM_URL", "").rstrip("/")   # empty = vision disabled
 VISION_EXPIRE_SEC = 3.0
-VISION_STALE_GRACE_SEC = 2.5       # after a camera connects: how long the service's old description is held back
+VISION_STALE_GRACE_SEC = 2.5       # after a source's pictures start: how long the service's old description is held back
+VISION_FRAMES_EXPIRE_SEC = 6.0     # without a picture of a source for this long she no longer sees through it
+VISION_SOURCES = ("camera", "screen")
 
-_vision_desc: str = ""
-_vision_desc_ts: float = 0.0
+
+class _Eye:
+    """What she sees through one source: the camera, or a screen the person shares.
+
+    She sees only while pictures of that source arrive: a client is connected and its frames reach the vision
+    service (frame). A client that is connected and sends none (a share that ended on its side, a page the browser
+    put to sleep) shows her nothing. The vision service goes on answering with its last description when the frames
+    stop, and it describes a frame only when the picture has changed. So what it says while no picture arrives is an
+    old picture (remembered as stale), and when the pictures start again that same text is held back for
+    VISION_STALE_GRACE_SEC: time for the service to describe what the source shows now. If it still says the same
+    after that, the source is back on what she saw before, and she sees it."""
+
+    def __init__(self):
+        self.desc = ""
+        self.desc_ts = 0.0
+        self.clients = 0
+        self.stale = ""                # what the vision service says while no picture arrives: an old picture
+        self.since = 0.0               # when the pictures started, after none (time.monotonic)
+        self.frame_ts = 0.0            # when the newest picture arrived (time.monotonic); 0.0: none since it came on
+
+    def seeing(self) -> bool:
+        """A client is connected and its pictures arrive."""
+        return (self.clients > 0 and self.frame_ts > 0.0
+                and (time.monotonic() - self.frame_ts) <= VISION_FRAMES_EXPIRE_SEC)
+
+    def fresh(self) -> str:
+        # The vision service keeps answering with its last description after the frames stop, so the age of a poll
+        # says nothing about the age of the picture: only pictures that arrive make it what she sees now.
+        if self.seeing() and self.desc and (time.time() - self.desc_ts) <= VISION_EXPIRE_SEC:
+            return self.desc
+        return ""
+
+    def take(self, desc: str) -> None:
+        """A description polled from the vision service: kept only while pictures arrive."""
+        if not desc:
+            return
+        if not self.seeing():
+            self.stale = desc
+            return
+        if desc == self.stale and (time.monotonic() - self.since) < VISION_STALE_GRACE_SEC:
+            return
+        self.stale = ""
+        self.desc = desc
+        self.desc_ts = time.time()
+
+    def starting(self) -> bool:
+        """The next picture begins a new time of seeing: the first one since the source came on, or the first after
+        a gap. The vision service is told so with that picture (ws_camera), and forgets what it saw there before."""
+        return self.frame_ts <= 0.0 or (time.monotonic() - self.frame_ts) > VISION_FRAMES_EXPIRE_SEC
+
+    def frame(self) -> None:
+        """A picture of this source went on to the vision service. The first one, and the first after a gap, starts
+        the moment from which the service's old description is held back for a while (take)."""
+        now = time.monotonic()
+        if self.starting():
+            self.since = now
+            self.stale = self.desc or self.stale        # what she saw before the gap is an old picture as well
+            self.desc = ""
+            self.desc_ts = 0.0
+        self.frame_ts = now
+
+    def joined(self) -> None:
+        """One client connected. She sees through it from its first picture (frame)."""
+        if self.clients <= 0:
+            self.clients = 0
+            self.frame_ts = 0.0
+        self.clients += 1
+
+    def left(self) -> None:
+        """One client disconnected. With the last one gone she sees nothing there: the description is dropped, and
+        remembered as stale so that the service's repeat of it is not taken at once for a new one when a client
+        returns."""
+        self.clients = max(0, self.clients - 1)
+        if self.clients == 0:
+            self.stale = self.desc or self.stale
+            self.desc = ""
+            self.desc_ts = 0.0
+            self.frame_ts = 0.0
+
+
+_vision_eyes = {source: _Eye() for source in VISION_SOURCES}
 _vision_her_line: str = ""
 _vision_lang: str = "CHINESE"
-_vision_camera_clients: int = 0
-_vision_stale: str = ""               # what the vision service says while no camera is connected: an old picture
-_vision_camera_since: float = 0.0     # when the first camera connected, after none (time.monotonic)
-_vlm_subscribers: list = []            # [(WebSocket, asyncio.Queue)]
+_vlm_subscribers: list = []            # [(WebSocket, asyncio.Queue, the sources whose frames it takes)]
 _vision_poll_task = None
 
 _VLM_PROMPT_TEMPLATES = {
@@ -2237,78 +2326,72 @@ _VISION_SUFFIX_TEMPLATES = {
     "CHINESE": "（你在视频中看到：{desc}）",
     "JAPANESE": "（ビデオ通話で見えているのは：{desc}）",
 }
+# The same two for a screen the person shares: the picture is a screen, not a person in a room.
+# (It names the picture as the screen first: asked as "you are on a video call, and they are sharing their screen",
+# the small model began some descriptions with the call instead of the screen.)
+_VLM_SCREEN_PROMPT_TEMPLATES = {
+    "ENGLISH": ('This picture is the computer screen that someone is sharing with you on a video call. '
+                'Describe what is on the screen in two concise sentences: which app or page is open, and what '
+                'is happening in it. Output only the description itself — no preamble, no restating these '
+                'instructions. For context, you just said: "{context}"'),
+    "CHINESE": '这张图片是别人在视频通话中向你共享的电脑屏幕。用两句简洁的话描述屏幕上的内容：打开的是什么应用或页面，上面正在发生什么。只输出描述本身，不要开场白，不要复述这段指令。作为上下文参考，你刚才说了："{context}"',
+    "JAPANESE": 'この画像は、ビデオ通話で相手があなたに共有しているパソコンの画面です。画面に映っているものを簡潔に2文で描写してください：開いているアプリやページと、そこで起きていること。描写だけを出力し、前置きやこの指示の復唱はしないでください。文脈として、あなたは先ほどこう言いました：「{context}」',
+}
+_VISION_SCREEN_SUFFIX_TEMPLATES = {
+    "ENGLISH": "（on the screen shared with you, you can see: {desc}）",
+    "CHINESE": "（你在对方共享的屏幕上看到：{desc}）",
+    "JAPANESE": "（相手が共有している画面に見えているのは：{desc}）",
+}
+_VISION_TEMPLATES = {"camera": (_VLM_PROMPT_TEMPLATES, _VISION_SUFFIX_TEMPLATES),
+                     "screen": (_VLM_SCREEN_PROMPT_TEMPLATES, _VISION_SCREEN_SUFFIX_TEMPLATES)}
 
 
-def _vision_fresh_desc() -> str:
-    # She sees only while a camera is connected. The vision service keeps answering with its last description
-    # after the frames stop, so the age of a poll says nothing about the age of the picture.
-    if _vision_camera_clients > 0 and _vision_desc and (time.time() - _vision_desc_ts) <= VISION_EXPIRE_SEC:
-        return _vision_desc
-    return ""
+def _vision_source(value) -> str:
+    """The source a /ws/camera client names in its address (?source=screen); the camera without a name it knows."""
+    return value if value in VISION_SOURCES else "camera"
 
 
-def _vision_take(desc: str) -> None:
-    """A description polled from the vision service: kept only while a camera is connected.
-
-    The service goes on answering with its last description when the frames stop, and it describes a frame only
-    when the picture has changed. So what it says while no camera is on is an old picture (remembered as stale), and
-    when a camera returns that same text is held back for VISION_STALE_GRACE_SEC: time for the service to describe
-    what the camera shows now. If it still says the same after that, the camera is back on the scene she saw before,
-    and she sees it."""
-    global _vision_desc, _vision_desc_ts, _vision_stale
-    if not desc:
-        return
-    if _vision_camera_clients <= 0:
-        _vision_stale = desc
-        return
-    if desc == _vision_stale and (time.monotonic() - _vision_camera_since) < VISION_STALE_GRACE_SEC:
-        return
-    _vision_stale = ""
-    _vision_desc = desc
-    _vision_desc_ts = time.time()
+def _vision_feed_sources(value) -> frozenset:
+    """The sources whose frames a /ws/vlm_feed subscriber takes (?sources=camera,screen). Without the word it is a
+    subscriber of the older contract: the camera's frames only, the one kind it knows."""
+    named = frozenset(part.strip() for part in str(value or "").split(",")) & frozenset(VISION_SOURCES)
+    return named or frozenset({"camera"})
 
 
-def _vision_camera_joined() -> None:
-    """One camera client connected. The first one (after none) starts the moment from which the service's old
-    description is held back for a while (_vision_take)."""
-    global _vision_camera_clients, _vision_camera_since
-    if _vision_camera_clients <= 0:
-        _vision_camera_clients = 0
-        _vision_camera_since = time.monotonic()
-    _vision_camera_clients += 1
-
-
-def _vision_camera_left() -> None:
-    """One camera client disconnected. With the last one gone she sees nothing: the description is dropped, and
-    remembered as stale so that the service's repeat of it is not taken at once for a new one when a camera returns."""
-    global _vision_camera_clients, _vision_desc, _vision_desc_ts, _vision_stale
-    _vision_camera_clients = max(0, _vision_camera_clients - 1)
-    if _vision_camera_clients == 0:
-        _vision_stale = _vision_desc or _vision_stale
-        _vision_desc = ""
-        _vision_desc_ts = 0.0
+def _vision_frame_name(source: str, first: bool = False):
+    """The message that goes to the feed right before a frame, or None for a frame that travels alone: the camera's,
+    as it always did. A screen's frame is named, and so is the first frame of a source that just came on."""
+    if source == "camera" and not first:
+        return None
+    return json.dumps({"type": "frame", "source": source, **({"first": True} if first else {})})
 
 
 def vision_suffix_for(text: str) -> str:
-    """Suffix appended to a committed user turn while she can actually see."""
+    """Suffix appended to a committed user turn while she can actually see: what the camera shows, then what a
+    shared screen shows, each only while it is on and fresh."""
     if not VLM_URL or not text:
         return ""
-    desc = _vision_fresh_desc()
-    if not desc:
-        return ""
     lang = _vision_lang if _vision_lang in _VISION_SUFFIX_TEMPLATES else "CHINESE"
-    return _VISION_SUFFIX_TEMPLATES[lang].format(desc=desc)
+    suffix = ""
+    for source in VISION_SOURCES:
+        desc = _vision_eyes[source].fresh()
+        if desc:
+            suffix += _VISION_TEMPLATES[source][1][lang].format(desc=desc)
+    return suffix
 
 
-def _build_vlm_prompt() -> str:
-    lang = _vision_lang if _vision_lang in _VLM_PROMPT_TEMPLATES else "CHINESE"
+def _build_vlm_prompt(source: str = "camera") -> str:
+    templates = _VISION_TEMPLATES[source][0]
+    lang = _vision_lang if _vision_lang in templates else "CHINESE"
     context = _vision_her_line or "(nothing yet)"
-    return _VLM_PROMPT_TEMPLATES[lang].format(context=context)
+    return templates[lang].format(context=context)
 
 
 def _vision_prompt_message() -> str:
-    return json.dumps({"type": "prompt_update", "prompt": _build_vlm_prompt(),
-                       "language": _vision_lang}, ensure_ascii=False)
+    # "prompt" is the camera's (the TravelProp contract); "prompts" names the prompt of every other source
+    return json.dumps({"type": "prompt_update", "prompt": _build_vlm_prompt(), "language": _vision_lang,
+                       "prompts": {source: _build_vlm_prompt(source) for source in VISION_SOURCES if source != "camera"}},
+                      ensure_ascii=False)
 
 
 def _vision_queue_put(q, item):
@@ -2328,7 +2411,7 @@ def _vision_queue_put(q, item):
 
 def _vision_broadcast_prompt():
     msg = _vision_prompt_message()
-    for _ws, q in list(_vlm_subscribers):
+    for _ws, q, _sources in list(_vlm_subscribers):
         _vision_queue_put(q, msg)
 
 
@@ -2363,9 +2446,10 @@ async def _vision_poll_loop():
                     try:
                         async with client.get(f"{VLM_URL}/api/latest") as resp:
                             data = await resp.json()
-                        desc = (data.get("description") or "").strip()
-                        if desc and data.get("ok"):
-                            _vision_take(desc)
+                        if data.get("ok"):
+                            # "description" is the camera's; a shared screen's comes under its own name
+                            _vision_eyes["camera"].take(str(data.get("description") or "").strip())
+                            _vision_eyes["screen"].take(str(data.get("screen") or "").strip())
                     except Exception:
                         pass
                     await asyncio.sleep(0.7)
@@ -2381,11 +2465,15 @@ def _ensure_vision_poller():
 
 @app.websocket("/ws/camera")
 async def ws_camera(ws: WebSocket):
-    """Browser camera frames in (binary JPEG), fanned out to /ws/vlm_feed subscribers."""
+    """Browser frames in (binary JPEG), fanned out to /ws/vlm_feed subscribers: the camera's, or with ?source=screen
+    the frames of a screen the person shares. Each source has its own eye (_Eye), which is open only while its
+    frames go on to a subscriber that takes them."""
+    source = _vision_source(ws.query_params.get("source"))
+    eye = _vision_eyes[source]
     await ws.accept()
     _ensure_vision_poller()
-    _vision_camera_joined()
-    logger.info("[vision] camera client connected")
+    eye.joined()
+    logger.info(f"[vision] {source} client connected")
     try:
         while True:
             msg = await ws.receive()
@@ -2393,29 +2481,39 @@ async def ws_camera(ws: WebSocket):
                 break
             frame = msg.get("bytes")
             if frame:
-                for _sub_ws, q in list(_vlm_subscribers):
-                    _vision_queue_put(q, frame)
+                # the first picture of a time of seeing says so (also after a gap, and until a subscriber hears it)
+                name = _vision_frame_name(source, eye.starting())
+                item = frame if name is None else (name, frame)
+                relayed = False
+                for _sub_ws, q, sources in list(_vlm_subscribers):
+                    if source in sources:
+                        _vision_queue_put(q, item)
+                        relayed = True
+                if relayed:
+                    eye.frame()
     except WebSocketDisconnect:
         pass
     except Exception as error:
-        logger.debug(f"[vision] camera ws error: {error}")
+        logger.debug(f"[vision] {source} ws error: {error}")
     finally:
-        _vision_camera_left()
-        logger.info("[vision] camera client disconnected")
+        eye.left()
+        logger.info(f"[vision] {source} client disconnected")
 
 
 @app.websocket("/ws/vlm_feed")
 async def ws_vlm_feed(ws: WebSocket):
     """VLM subscribers: receive camera frames + prompt_update messages (TravelProp contract). They carry the camera's
     pictures and every sentence she speaks, and the one subscriber is the vision service on this PC: the socket opens
-    only for a caller on this PC itself (pet_window.is_local), never over Tailscale, a tunnel or another name."""
+    only for a caller on this PC itself (pet_window.is_local), never over Tailscale, a tunnel or another name.
+    A frame of a shared screen, and the first frame of a source that just came on, comes with its name right before
+    it (_vision_frame_name). A screen's frames go only to a subscriber that asked for them (?sources=camera,screen)."""
     if not pet_window.is_local(getattr(ws.client, "host", None), ws.headers):
         await ws.close(code=1008)                        # before accept: the handshake is refused (HTTP 403)
         return
     await ws.accept()
     _ensure_vision_poller()
     q: asyncio.Queue = asyncio.Queue(maxsize=3)
-    entry = (ws, q)
+    entry = (ws, q, _vision_feed_sources(ws.query_params.get("sources")))
     _vlm_subscribers.append(entry)
     logger.info(f"[vision] vlm subscriber connected ({len(_vlm_subscribers)})")
     try:
@@ -2427,6 +2525,9 @@ async def ws_vlm_feed(ws: WebSocket):
                 item = _vision_prompt_message()          # keepalive doubles as prompt refresh
             if isinstance(item, str):
                 await ws.send_text(item)
+            elif isinstance(item, tuple):                # (name, frame): a frame with its name right before it
+                await ws.send_text(item[0])
+                await ws.send_bytes(item[1])
             else:
                 await ws.send_bytes(item)
     except (WebSocketDisconnect, RuntimeError):
@@ -2450,16 +2551,19 @@ async def vision_status():
                     service = await resp.json()
         except Exception:
             service = None
-    age = (time.time() - _vision_desc_ts) if _vision_desc_ts else None
+    camera, screen = _vision_eyes["camera"], _vision_eyes["screen"]
+    age = (time.time() - camera.desc_ts) if camera.desc_ts else None
     return {
         "ok": True,
         "enabled": bool(VLM_URL),
         "url": VLM_URL or None,
         "service": service,
-        "description": _vision_fresh_desc(),
-        "last_description": _vision_desc,
+        "description": camera.fresh(),
+        "last_description": camera.desc,
         "description_age_s": round(age, 1) if age is not None else None,
-        "camera_clients": _vision_camera_clients,
+        "camera_clients": camera.clients,
+        "screen_description": screen.fresh(),       # what she sees on a shared screen now ("" while none is shared)
+        "screen_clients": screen.clients,
         "subscribers": len(_vlm_subscribers),
         "her_line": _vision_her_line,
         "language": _vision_lang,

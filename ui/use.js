@@ -251,7 +251,7 @@
     if (open) $("bgBlur").focus();
   });
   // clicks/drags inside the controls must not grab or zoom the model (the engine listens on the whole stage)
-  for (const box of document.querySelectorAll(".u-top, .u-menu, .u-panel, .u-dock, .u-drawer, .u-pip, .u-cam-badge, .pet-away-note")) {
+  for (const box of document.querySelectorAll(".u-top, .u-menu, .u-panel, .u-dock, .u-drawer, .u-pip, .u-cam-badge, .u-screen-badge, .pet-away-note")) {
 
     for (const evt of ["mousedown", "touchstart", "wheel"]) {
       box.addEventListener(evt, (e) => e.stopPropagation(), { passive: evt !== "wheel" });
@@ -451,6 +451,144 @@
   });
   window.addEventListener("beforeunload", () => camStop(true));
 
+  // ── share screen → she can see what is on it (frames go to /ws/camera?source=screen; the local VLM describes them
+  // apart from the camera's, so the camera and a shared screen can be on together) ──
+  // The browser's own picker chooses a screen, a window or a tab, and its own bar can end the share: the track then
+  // ends here too. A phone has no screen to share and her desktop window has no dock: the button stays hidden there.
+  const canShareScreen = !PET && !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+  const SCREEN_OFF = "Share your screen — let her see it (S)", SCREEN_ON = "Sharing your screen — she's looking… (S)";
+  const NO_VISION = "Vision is disabled — add the vision block in settings.json and relaunch.";
+  let screenWs = null, screenStream = null, screenVideo = null, screenTimer = null, screenPoll = null;
+  let screenActive = false, screenStarting = false, screenRequest = 0;
+  let visionEnabled = null;      // her eyes, as /api/vision said last (null: not known yet)
+
+  function refreshVision() {
+    getJSON("/api/vision").then((v) => { visionEnabled = !!(v && v.enabled); }).catch(() => {});
+  }
+
+  function screenShow() {
+    const btn = $("screenBtn");
+    btn.hidden = !canShareScreen;
+    btn.setAttribute("aria-pressed", String(screenActive));
+    btn.querySelector("use").setAttribute("href", screenActive ? "#i-screen" : "#i-screen-off");
+    if (!screenActive) btn.title = SCREEN_OFF;
+    $("screenBadge").hidden = !screenActive;
+  }
+
+  function screenStop(silent) {
+    const was = screenActive;
+    screenRequest++;
+    screenStarting = false;
+    screenActive = false;
+    clearInterval(screenTimer); screenTimer = null;
+    clearInterval(screenPoll); screenPoll = null;
+    if (screenWs) { try { screenWs.close(); } catch (_) {} screenWs = null; }
+    if (screenStream) { for (const t of screenStream.getTracks()) t.stop(); screenStream = null; }
+    screenVideo = null;
+    screenShow();
+    if (was && !silent) toast("Screen sharing off — she can't see your screen anymore.");
+  }
+
+  async function screenStart() {
+    if (screenActive || screenStarting) return;
+    if (visionEnabled === false) {            // known before the picker opens; asked again in case it was switched on
+      toast(NO_VISION, true);
+      refreshVision();
+      return;
+    }
+    const request = ++screenRequest;
+    screenStarting = true;
+    let stream;
+    try {
+      // asked for at once, before anything is awaited: a browser shows its picker only right after a click or a key.
+      // selfBrowserSurface: this tab is left out of the picker (she would look at herself).
+      stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { frameRate: { ideal: 4, max: 8 } }, audio: false, selfBrowserSurface: "exclude",
+      });
+    } catch (error) {
+      if (request === screenRequest) {
+        screenStarting = false;
+        const refusal = error && error.name === "NotAllowedError";
+        // the system itself said no (macOS without the Screen Recording permission): the person did pick a screen
+        if (refusal && /system/i.test(String(error.message || ""))) {
+          toast("Your system did not let the browser share the screen — allow screen recording for it in the system settings.", true);
+        } else if (refusal) toast("No screen was shared.");                                // the picker was closed
+        else toast("Screen sharing is not available here.", true);
+      }
+      return;
+    }
+    if (request !== screenRequest) { stream.getTracks().forEach((t) => t.stop()); return; }
+    screenStream = stream;
+    // the browser's own "Stop sharing", or the shared window or tab was closed: listened for from the first moment,
+    // so a share that ends while it is still starting is not left switched on
+    for (const track of stream.getVideoTracks()) {
+      track.addEventListener("ended", () => { if (screenStream === stream) screenStop(); });
+    }
+    let vision = null;
+    try { vision = await getJSON("/api/vision"); } catch (_) {}
+    if (request !== screenRequest) return;
+    if (vision) visionEnabled = !!vision.enabled;
+    if (vision && !vision.enabled) {
+      screenStop(true);
+      toast(NO_VISION, true);
+      return;
+    }
+    screenVideo = document.createElement("video");
+    screenVideo.srcObject = screenStream; screenVideo.muted = true; screenVideo.playsInline = true;
+    try { await screenVideo.play(); } catch (_) {}
+    if (request !== screenRequest) return;
+    if (stream.getVideoTracks().every((t) => t.readyState === "ended")) { screenStop(true); return; }   // it ended meanwhile
+    screenStarting = false;
+    const proto = location.protocol === "https:" ? "wss" : "ws";
+    const socket = screenWs = new WebSocket(`${proto}://${location.host}/ws/camera?source=screen`);
+    screenWs.binaryType = "arraybuffer";
+    let opened = false;
+    screenWs.onclose = () => {                // not by screenStop (it forgets the socket first): the gateway went away
+      if (screenWs !== socket) return;
+      screenStop(true);
+      toast(opened ? "Screen sharing stopped — the connection to her was lost." : "Screen sharing could not start — she did not answer.", true);
+    };
+    screenActive = true;
+    screenShow();
+    const canvas = document.createElement("canvas");
+    const sendFrame = () => {                 // one JPEG a second, its longer side 1280 at most: a screen is small things
+      if (!screenActive || !screenWs || screenWs.readyState !== 1 || !screenVideo || screenVideo.readyState < 2) return;
+      const vw = screenVideo.videoWidth, vh = screenVideo.videoHeight;
+      if (!vw || !vh) return;
+      const scale = Math.min(1, 1280 / Math.max(vw, vh));
+      canvas.width = Math.max(1, Math.round(vw * scale)); canvas.height = Math.max(1, Math.round(vh * scale));
+      canvas.getContext("2d").drawImage(screenVideo, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob((blob) => {
+        if (blob && screenWs === socket && socket.readyState === 1 && socket.bufferedAmount < 1000000) {
+          blob.arrayBuffer().then((buf) => { if (screenWs === socket) { try { socket.send(buf); } catch (_) {} } });
+        }
+      }, "image/jpeg", 0.8);
+    };
+    screenTimer = setInterval(sendFrame, 1000);
+    screenWs.onopen = () => {                 // her first picture at once, and only now the word that she sees it
+      if (screenWs !== socket) return;
+      opened = true;
+      sendFrame();
+      toast("Screen shared — she can see it now.");
+    };
+    $("screenBtn").title = SCREEN_ON;
+    screenPoll = setInterval(async () => {    // hover the button to read what she sees
+      try {
+        const v = await getJSON("/api/vision");
+        if (screenWs !== socket) return;
+        $("screenBtn").title = v.screen_description ? "She sees on your screen: " + v.screen_description : SCREEN_ON;
+      } catch (_) {}
+    }, 4000);
+  }
+
+  $("screenBtn").addEventListener("click", () => {
+    if (petBlocked()) return;
+    if (screenActive || screenStarting) screenStop(); else screenStart();
+  });
+  window.addEventListener("beforeunload", () => screenStop(true));
+  screenShow();
+  if (canShareScreen) refreshVision();
+
   // ── your preview box: drag it anywhere between the top bar and the dock, tap it for Hide; hidden it is a small
   // pill (the camera stays on) that a tap brings back. Where it sits and whether it is hidden: per browser. ──
   const PIP_POS = "openamika-camPipPos", PIP_HIDDEN = "openamika-camPipHidden";
@@ -606,7 +744,8 @@
   $("drawerBtn").addEventListener("click", () => drawerOpen($("drawer").hidden));
   $("drawerClose").addEventListener("click", () => drawerOpen(false));
 
-  // keyboard: W fill window · F fullscreen · L lock · M mic · C camera · Esc closes / exits — never while typing
+  // keyboard: W fill window · F fullscreen · L lock · M mic · C camera · S share screen · Esc closes / exits — never
+  // while typing
   document.addEventListener("keydown", (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented || e.isComposing) return;
     const t = e.target;
@@ -630,6 +769,7 @@
     else if (key === "l") setLocked(!locked);
     else if (key === "m") $("micBtn").click();
     else if (key === "c") $("camBtn").click();
+    else if (key === "s" && canShareScreen) $("screenBtn").click();
   });
 
   // ── SFX cache ──
@@ -1099,6 +1239,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
       closePopovers();
       drawerOpen(false);
       if (camActive || camStarting) camStop(true); // also cancel a pending permission request
+      if (screenActive || screenStarting) screenStop(true);
       $("petAwayTitle").focus();                   // not the button: a stray Space or Enter must not call her back
       petTimer = setInterval(() => refreshPet(true), 2500);     // her window can also close by itself
     } else $("fsBtn").focus();

@@ -843,6 +843,7 @@ class FeedSocket:
 
     def __init__(self, ns, client="127.0.0.1", host="127.0.0.1:53000", origin="http://127.0.0.1:53000", **headers):
         self.ns, self.client, self.events, self.subscribers = ns, SimpleNamespace(host=client), [], None
+        self.query_params = {}                              # no ?sources=: a subscriber of the older contract
         self.headers = {"host": host, **({"origin": origin} if origin else {}), **headers}
 
     async def accept(self):
@@ -863,9 +864,11 @@ class FeedSocket:
 @pytest.fixture
 def feed():
     quiet = SimpleNamespace(info=lambda *a: None, debug=lambda *a: None)
-    return lift({"ws_vlm_feed"}, {"pet_window": pet_window, "asyncio": asyncio, "_ensure_vision_poller": lambda: None,
-                                  "_vlm_subscribers": [], "logger": quiet, "WebSocketDisconnect": Gone,
-                                  "_vision_prompt_message": lambda: '{"type": "prompt_update"}', "WebSocket": object})
+    return lift({"ws_vlm_feed", "_vision_feed_sources"},
+                {"pet_window": pet_window, "asyncio": asyncio, "_ensure_vision_poller": lambda: None,
+                 "VISION_SOURCES": ("camera", "screen"), "_vlm_subscribers": [], "logger": quiet,
+                 "WebSocketDisconnect": Gone, "_vision_prompt_message": lambda: '{"type": "prompt_update"}',
+                 "WebSocket": object})
 
 
 def test_the_vision_service_on_this_pc_gets_the_feed(feed):

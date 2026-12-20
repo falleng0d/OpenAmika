@@ -143,7 +143,7 @@ everything this launcher started. Every process binds 127.0.0.1.
 | process | script | environment (Python 3.11) | port (setting) | health | talks to |
 |---|---|---|---|---|---|
 | launcher | `launch.py` | `envs/brain` | – | – | starts and watches the rest; writes `logs/` |
-| speech gateway | `speech/api.py` (FastAPI) | `envs/speech` (torch 2.10.0 + torchaudio, CUDA 12.8) | 53000 (`chat_port`) | `GET /health` | the browser (pages, `WS /ws/dialog`), the brain (Socket.IO client, `HANE_URL`), the voice server (Socket.IO client, `tts_url`), vision (`GET /api/latest`; relays camera frames on `WS /ws/vlm_feed`), messengers (`GET /api/status`) |
+| speech gateway | `speech/api.py` (FastAPI) | `envs/speech` (torch 2.10.0 + torchaudio, CUDA 12.8) | 53000 (`chat_port`) | `GET /health` | the browser (pages, `WS /ws/dialog`), the brain (Socket.IO client, `HANE_URL`), the voice server (Socket.IO client, `tts_url`), vision (`GET /api/latest`; relays camera and shared-screen frames on `WS /ws/vlm_feed`), messengers (`GET /api/status`) |
 | brain | `brain/webui.py` (Flask-SocketIO) | `envs/brain` (no torch) | 5202 (`brain_port`) | `GET /api/evo/health` | OpenRouter / Alibaba Model Studio / Ollama (LLM roles), the embedder (`POST /embed`), MCP servers (tools) |
 | embedder | `brain/embed_server.py` | `envs/embed` (torch 2.10.0, sentence-transformers) | 8011 (`embedder.port`) | `GET /health` | – (BAAI/bge-m3, cut to 768 dims) |
 | vision (her eyes) | `vision/vlm_service.py` | `envs/vision` (torch 2.10.0 + torchvision 0.25.0, transformers) | 8014 (`vision.port`) | `GET /api/health` | speech (`ws://127.0.0.1:53000/ws/vlm_feed`); only when `vision.enabled` |
@@ -220,7 +220,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | `speech/hane_parser.py`, `sentence_splitter.py`, `tts_emotion.py`, `tts_pause.py`, `tts_sfx.py`, `tts_text.py`, `voice_adapter.py`, `stt_carry.py` | streaming parse, sentence split, emotion tags, pauses, SFX tags, what her voice reads (capitals, dashes, ellipses), V2→V1 voice tags, carry-over of forced STT splits |
 | `speech/model.py`, `speech/utils/` | SenseVoice model code (FunAudioLLM, MIT); `speech/models/` holds the weights (not in git) |
 | `vendor/tts-engine/main.py` | her voice server (MIT, derived from the OpenSakura voice server); everything else in that folder is built by `setup_tts.py` |
-| `vision/vlm_service.py` | her eyes: a small local VLM describing the camera feed; `--check`, `--download` |
+| `vision/vlm_service.py` | her eyes: a small local VLM describing the camera feed and, apart from it, a screen shared from the Use page; `--check`, `--download` |
 | `messengers/service.py`, `core.py`, `advisors.py` | "Text her" on Discord / Telegram (`config/messengers.json`, §8.3): the bots, her turns one at a time, the HTTP API (`service.py`); the settings and their save, her notes for a turn, listening, channels and their rules, never say, budgets, the launcher's light (`core.py`); the joining-in and post-check advisors, `brain` and `decide` (`advisors.py`) |
 | `scripts/eval_chime_advisor.py`, `eval_post_check.py`, `eval_addressed.py`, `scan_repeats.py` | measure an advisor against the labelled cases in `tests/fixtures/` (`--advisor brain` asks her running brain), whether her quick line answers a message addressed to her in a public channel (any OpenAI-compatible server), and what the repeat rules change in a copy of her history (read only) |
 | `ui/` | the pages: `use.*` (stage, power, mic, telemetry, first-run wizard), `setup.*`, `tools.*`, `about.*`; `common.js` (nav, the health light), `live2d-engine.js` (Live2D playback, lipsync), `vendor/` (PixiJS, pixi-live2d-display, Live2D Cubism Core), `fonts/` (the pages' fonts, each family with its `OFL.txt`: Fraunces, Rajdhani, Plus Jakarta Sans, and of Noto Serif JP only the 30 files of 124 that hold what the pages set in it; no page loads a font from another site: `tests/test_ui_fonts.py`) |
@@ -1069,7 +1069,13 @@ the ranges and defaults as `limits` in `GET /api/status`):
 ## 7. The page
 
 `http://localhost:53000` (`chat_port`) redirects to `/use`. Pages: **Use** (`/use`: the Live2D stage, with the paper
-doll beside her while a task agent is on, power, mic, text box, camera button, the **Desktop pet** button (only in a
+doll beside her while a task agent is on, power, mic, text box, camera button, the **Share screen** button (in a
+computer's browser only, key **S**: the browser's picker chooses a screen, a window or a tab, and she sees it while it
+is shared, apart from the camera and together with it; its frames go to `/ws/camera?source=screen`, one JPEG a second
+with the longer side at most 1280, and `GET /api/vision` has what she sees there as `screen_description`; she sees it
+only while those frames arrive, and the camera likewise, so a tab that the browser has put to sleep shows her
+nothing; the first frame after such a gap starts her description afresh), the
+**Desktop pet** button (only in a
 browser on the PC she runs on, §8.2), model picker, the **Her helpers**
 card (jobs in flight; Approve / Deny / Answer / Stop for anything waiting on the person), the **Tool dialogue**
 card (Professional), cost and latency telemetry, the first-run wizard), **Setup** (`/setup`:
@@ -1127,9 +1133,9 @@ Not installed by the setup (but for discord.py, which "Text her" needs: §8.3); 
   `Helpers can be set up and started only on the PC OpenAmika runs on.` (like the desktop pet's buttons, §8.2), and
   so does Forget one person (`POST /api/build_f/forget`: 403 `Forgetting a person works only on the PC OpenAmika runs
   on.`). The rest works from the phone, the Text her card's save, channel editor and Test included: her pages, the
-  conversation (`/ws/dialog`), its camera (`/ws/camera`), every setting, approving or answering a helper, accepting
+  conversation (`/ws/dialog`), its camera and a shared screen (`/ws/camera`), every setting, approving or answering a helper, accepting
   the IoT safety statement and the smart-home panel; an approval or an acceptance there can start a helper that is
-  already set up and enabled on this PC. `/ws/vlm_feed` (the camera's frames and her spoken lines) opens only for a
+  already set up and enabled on this PC. `/ws/vlm_feed` (the camera's and a shared screen's frames and her spoken lines) opens only for a
   caller on this PC itself under a local name (the vision service; her
   own pages opened on this PC pass that too), never over Tailscale. Every page it serves still includes the Tools page,
   whose raw editor shows `config/tools.json` with each value that is or may be a key as `__OPENAMIKA_KEEP_SECRET__`
@@ -1387,7 +1393,7 @@ expressions.
     (waiting on the process handle on Windows, or checking `/proc/<pid>/stat` start jiffies on Linux), so a stopped
     OpenAmika leaves no window behind.
   - *While she is out*: the tab shows "Amika is on your desktop" (`.stage-area.pet-away`: its render loop is paused
-    with `avatar.setPaused`, the camera is stopped, the top bar is hidden; keyboard focus rests on that title, one
+    with `avatar.setPaused`, the camera and a shared screen are stopped, the top bar is hidden; keyboard focus rests on that title, one
     Tab before **Bring her back here**, so a stray Space or Enter does not call her back) and asks `GET /api/pet`
     every 2.5 s, since her window can also close by itself; the tab then rests, it does not connect by itself. A tab
     that tries to connect meanwhile gets `{"type": "ai_error", "code": "pet_session"}` and close code 1008 instead
@@ -1948,9 +1954,9 @@ envs/brain/bin/python -m pip install -r requirements-dev.txt
 envs/brain/bin/python -B -m pytest tests -k "not live" -p no:cacheprovider -q
 ```
 
-2,502 offline tests (pytest's own count with `-k "not live"`, 2026-12-13, on a Windows install without MekaHime's
-archived corpora: 2,378 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
-the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 1,965 passed and 537
+2,571 offline tests (pytest's own count with `-k "not live"`, 2026-12-19, on a Windows install without MekaHime's
+archived corpora: 2,447 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
+the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 2,034 passed and 537
 skipped; 95 of the skips are tests that only run on Linux, and one runs only where pywebview is installed, as
 in linux-check's `pet` job; 131 subtests): the output contract and both streaming parsers (parity), prompt
 assembly, memory, the usage
@@ -1986,7 +1992,10 @@ connects; `tests/test_messengers_http.py`: the messengers service's HTTP API; `t
 voice server's `Host` rule, its callers, `--host 0.0.0.0` and WebSocket only; `tests/test_embed_server.py`,
 `tests/test_vlm_service.py`: the embedder's and the vision service's `Host` rule (and the embedder's `Origin` and JSON
 rule, and `--host 0.0.0.0`), their
-pinned snapshot, what is set aside, an offline start that writes nothing, a ledger that cannot be written), the
+pinned snapshot, what is set aside, an offline start that writes nothing, a ledger that cannot be written, and the
+vision service's two kinds of pictures, the camera's and a shared screen's, each with its own frame, change gate,
+prompt and description; `tests/test_vision_fresh.py`: the gateway's eye for each of them, which closes when its
+source goes off), the
 helpers' keys that never reach the Tools page (`tests/test_tools_secrets.py`), her self-hosted fonts and how long a
 browser keeps them (`tests/test_ui_fonts.py`), the diagnose zip and a stopped component's reason without what she
 heard, said or was sent (`tests/test_launch_diagnose_words.py`, 100 tests: every log call of `messengers/*.py`
@@ -2059,7 +2068,10 @@ are done only when the gateway did it and show its refusal in its own words, and
 editor at five window sizes (what a save sends, the checklist of a channel open to everyone, a channel her bot cannot
 see or write in, the never-say box, Forget one person on this PC and on another device, the limits as the service
 serves them, `tests/browser/fixtures/limits.json`, which a Python test compares with `core.limits()`, and a missing
-discord.py in the words the service gives for its system). 113 tests, 2026-12-13.
+discord.py in the words the service gives for its system). The Share screen button is checked with a canvas as the
+shared screen (its frames and their size, the camera beside it, the browser ending the share, a closed picker, her
+eyes switched off, a share that ends while it starts, a gateway that does not answer, a phone without the
+button). 127 tests, 2026-12-19.
 
 ## 11. Changing her safely
 

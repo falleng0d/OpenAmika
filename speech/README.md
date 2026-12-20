@@ -76,7 +76,16 @@ carries the `Origin` of a page under another name; without a proxy in front of h
 
 - Pages: `/use`, `/setup`, `/tools`, `/flow`; `GET /health` (device, GPU name, model state).
 - `WS /ws/dialog`: the conversation (binary PCM + JSON both ways; see `brain/PROTOCOL.md` and `/flow`).
-- `WS /ws/camera`, `WS /ws/vlm_feed`, `GET /api/vision`: the optional camera. `/ws/vlm_feed` (the frames and her
+- `WS /ws/camera`, `WS /ws/vlm_feed`, `GET /api/vision`: her optional eyes. `/ws/camera` takes the camera's frames,
+  and with `?source=screen` the frames of a screen shared from the Use page. The two stay apart: a screen's frame
+  goes to the feed with `{"type":"frame","source":"screen"}` right before it, and `/api/vision` has `description`
+  (the camera) and `screen_description` (the shared screen). The first frame of a source that just came on, or
+  whose frames come back after 6 s without one, is named with `"first": true` (the camera's too): the vision
+  service then forgets what it saw there before and describes that frame whatever it shows. A subscriber gets a
+  screen's frames only when it asked for them
+  (`/ws/vlm_feed?sources=camera,screen`, as `vision/vlm_service.py` does); one that names no sources gets the
+  camera's only. She sees through a source only while its frames arrive: a connected client that sends none
+  shows her nothing. `/ws/vlm_feed` (the frames and her
   spoken lines) opens only for a caller on this PC itself: a loopback caller, no forwarding header, a local `Host`.
   That is the vision service, and her own pages opened on this PC pass it too; never a device over Tailscale.
 - `/api/build_f/*`: proxies to the brain (status, models, persona, tools, memory wipe/reset, the conversation

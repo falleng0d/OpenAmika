@@ -19,6 +19,7 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, [], 'no browser script errors'));
+  const visionReplies = [...(options.visionReplies || [])];       // one for each request, then options.vision
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     const p = url.pathname;
@@ -45,18 +46,40 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
       }
       return route.fulfill({ body: await fs.readFile(f), contentType });
     }
+    if (p === '/api/vision' && visionReplies.length) {
+      const reply = visionReplies.shift();
+      return reply ? route.fulfill({ json: reply }) : route.fulfill({ status: 503, body: 'vision status unavailable' });
+    }
     const fixtures = {
       '/api/build_f/persona': { onboarded: true },
       '/api/stage': { blur: 12, background: null },
       '/api/avatar/models': { models: [], emotions: [] },
-      '/api/vision': { enabled: true },
+      '/api/vision': options.vision || { enabled: true },
       '/api/pet': options.petInfo || { supported: true, local: false },
     };
     return route.fulfill({ json: fixtures[p] || {} });
   });
   await page.addInitScript(({ host, handover, mediaDevices, savedDevices, outputFailure, inputFailure, platform,
-    startMove }) => {
-    window.fixture = { sockets: [], streams: [], requests: [], pending: [], holdMedia: false, denyMedia: false };
+    startMove, noScreenShare }) => {
+    window.fixture = { sockets: [], streams: [], requests: [], pending: [], holdMedia: false, denyMedia: false,
+      screens: [], screenRequests: [], pendingScreen: [], holdScreen: false, refuseScreen: '', screenSize: [1920, 1080] };
+    // A shared screen: a canvas of the screen's size stands in for it (no picker, no real screen). refuseScreen names
+    // the error of a closed picker ('NotAllowedError') or of a browser that cannot share ('NotFoundError').
+    if (noScreenShare) navigator.mediaDevices.getDisplayMedia = undefined;            // a phone's browser has none
+    else navigator.mediaDevices.getDisplayMedia = async options => {
+      fixture.screenRequests.push(options);
+      if (fixture.holdScreen) await new Promise(resolve => fixture.pendingScreen.push(resolve));
+      if (fixture.refuseScreen) throw new DOMException(fixture.refuseWords || 'Test: nothing shared', fixture.refuseScreen);
+      const canvas = document.createElement('canvas');
+      [canvas.width, canvas.height] = fixture.screenSize;
+      const ink = canvas.getContext('2d');
+      const paint = () => { ink.fillStyle = '#1d3557'; ink.fillRect(0, 0, canvas.width, canvas.height); };
+      paint();
+      const stream = canvas.captureStream(10);
+      const repaint = setInterval(() => stream.getTracks().some(t => t.readyState === 'live') ? paint() : clearInterval(repaint), 100);
+      fixture.screens.push(stream);
+      return stream;
+    };
     for (const [kind, id] of Object.entries(savedDevices || {})) localStorage.setItem('openamika-' + kind + 'Device', id);
     if (mediaDevices) {
       navigator.mediaDevices.enumerateDevices = async () => mediaDevices;
@@ -87,7 +110,10 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
       constructor(url) {
         this.url = url; this.readyState = 0; this.bufferedAmount = 0; this.sent = [];
         fixture.sockets.push(this);
-        setTimeout(() => { if (this.readyState === 0) { this.readyState = 1; this.onopen?.({}); } }, 0);
+        setTimeout(() => {
+          if (fixture.refuseSockets) { this.readyState = 3; this.onclose?.({}); }        // the gateway does not answer
+          else if (this.readyState === 0) { this.readyState = 1; this.onopen?.({}); }
+        }, 0);
       }
       send(data) { this.sent.push(data); }
       close() { this.readyState = 3; setTimeout(() => this.onclose?.({}), 40); }
@@ -108,7 +134,7 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
     };
   }, { host: !!options.host, handover: options.handover, mediaDevices: options.mediaDevices,
     savedDevices: options.savedDevices, outputFailure: options.outputFailure, inputFailure: options.inputFailure,
-    platform: options.platform, startMove: options.startMove });
+    platform: options.platform, startMove: options.startMove, noScreenShare: !!options.noScreenShare });
   await page.goto('http://localhost:53999/use?' + (options.pet ? 'pet=1' : 'kiosk=1'));
   await page.waitForFunction(({ ready, pending }) => window.OA && window.OpenAmikaAvatar &&
     (pending ? !!fixture.avatarOptions : ready ? Array.isArray(fixture.busyHistory) && fixture.busyHistory.length
@@ -117,6 +143,9 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
 }
 const pressed = (page, id, value) => page.waitForFunction(([id, value]) => document.getElementById(id).getAttribute('aria-pressed') === String(value), [id, value]);
 const noTracks = page => page.waitForFunction(() => fixture.streams.every(s => s.getTracks().every(t => t.readyState === 'ended')));
+const noScreens = page => page.waitForFunction(() => fixture.screens.every(s => s.getTracks().every(t => t.readyState === 'ended')));
+const toastSays = (page, words) => page.waitForFunction(words => [...document.querySelectorAll('.oa-toast')].some(e => e.textContent.includes(words)), words);
+const screenSockets = page => page.evaluate(() => fixture.sockets.filter(s => s.url.endsWith('/ws/camera?source=screen')).length);
 
 async function engineFunctions(names, bindings = {}) {
   const source = (await fs.readFile(path.join(root, 'ui/live2d-engine.js'), 'utf8')).replace(/\r\n/g, '\n');
@@ -965,8 +994,9 @@ test('pet stage fills its window transparently and keeps only pet controls', asy
   }
   // Page-only shortcuts cannot silently turn on the pet's hidden camera or change the browser's model lock.
   const lock = await p.evaluate(() => localStorage.getItem('openamika-stageLocked'));
-  for (const key of ['c', 'w', 'f', 'l']) await p.keyboard.press(key);
+  for (const key of ['c', 's', 'w', 'f', 'l']) await p.keyboard.press(key);
   assert.equal(await p.evaluate(() => fixture.requests.length), 0);
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 0, 'her desktop window shares no screen');
   assert.equal(await p.locator('#stageArea').evaluate(e => e.classList.contains('u-big')), false);
   assert.equal(await p.evaluate(() => localStorage.getItem('openamika-stageLocked')), lock);
   await p.clock.install();
@@ -1081,6 +1111,244 @@ test('the small-model warning spares Gemma 4 26B under any of its names, and sti
   }
   for (const name of ['gemma4:e4b', 'gemma3:12b', 'qwen3:8b', 'llama3.1:8b']) {
     assert.match(await warn(name), /^She will not sound like herself\./, name);
+  }
+});
+
+test('Share screen sits next to the camera and sends her the screen apart from the camera', async t => {
+  const p = await open(t);
+  const dock = await p.evaluate(() => [...document.querySelectorAll('.u-dock > button')].filter(b => !b.hidden && getComputedStyle(b).display !== 'none').map(b => b.id));
+  assert.deepEqual(dock, ['powerBtn', 'micBtn', 'camBtn', 'screenBtn', 'stopBtn']);
+  const look = () => p.evaluate(() => ({ pressed: screenBtn.getAttribute('aria-pressed'), icon: screenBtn.querySelector('use').getAttribute('href'),
+    title: screenBtn.title, name: screenBtn.textContent.trim(), badge: !screenBadge.hidden }));
+  assert.deepEqual(await look(), { pressed: 'false', icon: '#i-screen-off', title: 'Share your screen — let her see it (S)', name: 'Share screen', badge: false });
+  for (const id of ['i-screen', 'i-screen-off']) assert.equal(await p.locator('symbol#' + id).count(), 1, id + ' is drawn');
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  assert.deepEqual(await p.evaluate(() => fixture.screenRequests), [{ video: { frameRate: { ideal: 4, max: 8 } }, audio: false, selfBrowserSurface: 'exclude' }]);
+  assert.equal(await p.evaluate(() => fixture.requests.length), 0, 'no camera or microphone was asked for');
+  assert.deepEqual(await look(), { pressed: 'true', icon: '#i-screen', title: "Sharing your screen — she's looking… (S)", name: 'Share screen', badge: true });
+  assert.match(await p.locator('#screenBadge').textContent(), /Sharing your screen · she sees this/);
+  await toastSays(p, 'Screen shared');
+  // her frames: JPEG pictures on a socket of their own, the 1920x1080 screen shrunk to 1280 wide
+  await p.waitForFunction(() => fixture.sockets.at(-1).sent.length >= 1);
+  assert.equal(await p.evaluate(() => fixture.sockets.at(-1).url), 'ws://localhost:53999/ws/camera?source=screen');
+  const frame = await p.evaluate(async () => {
+    const data = fixture.sockets.at(-1).sent[0];
+    const picture = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
+    return { binary: data instanceof ArrayBuffer, jpeg: [...new Uint8Array(data.slice(0, 2))], size: [picture.width, picture.height] };
+  });
+  assert.deepEqual(frame, { binary: true, jpeg: [0xff, 0xd8], size: [1280, 720] });
+  // the camera goes on beside it, on its own socket, and the screen can stop without it
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  assert.deepEqual(await p.evaluate(() => fixture.sockets.map(s => s.url.split('/ws/')[1])), ['camera?source=screen', 'camera']);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
+  await noScreens(p);
+  await toastSays(p, "Screen sharing off — she can't see your screen anymore.");
+  assert.deepEqual(await look(), { pressed: 'false', icon: '#i-screen-off', title: 'Share your screen — let her see it (S)', name: 'Share screen', badge: false });
+  assert.equal(await p.evaluate(() => fixture.sockets[0].readyState), 3, 'the screen socket is closed');
+  await pressed(p, 'camBtn', true);
+  assert.equal(await p.evaluate(() => fixture.streams[0].getVideoTracks()[0].readyState), 'live');
+  assert.equal(await p.evaluate(() => fixture.sockets[1].readyState), 1, 'the camera socket stays open');
+});
+
+test('a tall window is shared upright, and a small one is never enlarged', async t => {
+  const p = await open(t);
+  for (const [shared, sent] of [[[1080, 1920], [720, 1280]], [[800, 600], [800, 600]], [[3840, 2160], [1280, 720]]]) {
+    await p.evaluate(size => { fixture.screenSize = size; }, shared);
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+    await p.waitForFunction(() => fixture.sockets.at(-1).sent.length >= 1);
+    const size = await p.evaluate(async () => {
+      const picture = await createImageBitmap(new Blob([fixture.sockets.at(-1).sent[0]], { type: 'image/jpeg' }));
+      return [picture.width, picture.height];
+    });
+    assert.deepEqual(size, sent, shared.join('x'));
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
+  }
+});
+
+test('the browser ending the share turns the button off; a closed picker shares nothing and can be retried', async t => {
+  const p = await open(t);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  // the browser's own "Stop sharing" bar, or the shared window was closed: the track ends by itself
+  await p.evaluate(() => { const track = fixture.screens[0].getVideoTracks()[0]; track.stop(); track.dispatchEvent(new Event('ended')); });
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  await toastSays(p, "Screen sharing off — she can't see your screen anymore.");
+  assert.equal(await p.evaluate(() => fixture.sockets[0].readyState), 3);
+  // the picker is closed without a choice
+  await p.evaluate(() => { fixture.refuseScreen = 'NotAllowedError'; });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'No screen was shared.');
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await screenSockets(p), 1, 'no socket for a share that never started');
+  // a browser that cannot share at all says so as an error
+  await p.evaluate(() => { fixture.refuseScreen = 'NotFoundError'; });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'Screen sharing is not available here.');
+  await pressed(p, 'screenBtn', false);
+  await p.evaluate(() => { fixture.refuseScreen = ''; });
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  assert.equal(await screenSockets(p), 2);
+});
+
+test('the screen socket closing ends the share and says so; an old socket closing later changes nothing', async t => {
+  const p = await open(t);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await toastSays(p, 'Screen shared');                              // said when the socket opened, not before
+  await p.evaluate(() => fixture.sockets[0].onclose({}));          // the gateway went away
+  await pressed(p, 'screenBtn', false);
+  await noScreens(p);
+  await toastSays(p, 'Screen sharing stopped — the connection to her was lost.');
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await p.evaluate(() => fixture.sockets[0].onclose?.({}));         // the first socket once more: not this share's
+  await pressed(p, 'screenBtn', true);
+  assert.equal(await p.evaluate(() => fixture.screens[1].getVideoTracks()[0].readyState), 'live');
+});
+
+test('a gateway that does not answer ends the share before it is called shared', async t => {
+  const p = await open(t);
+  await p.evaluate(() => { fixture.refuseSockets = true; });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'Screen sharing could not start — she did not answer.');
+  await pressed(p, 'screenBtn', false);
+  await noScreens(p);
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  assert.equal(await p.evaluate(() => fixture.sockets.at(-1).sent.length), 0);
+});
+
+test('the first picture leaves as soon as the socket is open', async t => {
+  const p = await open(t);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await p.waitForFunction(() => fixture.sockets.at(-1).sent.length >= 1, null, { timeout: 600 });    // not a second later
+});
+
+test('a second click and a move to the desktop while the picker is open share nothing', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await p.route('**/api/pet/open', route => route.fulfill({ json: { ok: true } }));
+  await p.route('**/api/pet/close', route => route.fulfill({ json: { ok: true, had_session: false } }));
+  await p.evaluate(() => { fixture.holdScreen = true; });
+  await p.locator('#screenBtn').click();
+  await p.waitForFunction(() => fixture.pendingScreen.length === 1);
+  await p.locator('#screenBtn').click();                             // changed their mind: the picker is still open
+  await p.evaluate(() => fixture.pendingScreen.shift()());           // ... and then a screen is picked after all
+  await p.waitForFunction(() => fixture.screens.length === 1);
+  await noScreens(p);
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await screenSockets(p), 0);
+  await p.locator('#screenBtn').click();
+  await p.waitForFunction(() => fixture.pendingScreen.length === 1);
+  await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();   // she moves to the desktop meanwhile
+  await p.locator('#petAway').waitFor({ state: 'visible' });
+  await p.evaluate(() => fixture.pendingScreen.shift()());
+  await p.waitForFunction(() => fixture.screens.length === 2);
+  await noScreens(p);
+  assert.equal(await screenSockets(p), 0);
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+});
+
+test('a system that forbids screen recording is named as the reason', async t => {
+  const p = await open(t);
+  await p.evaluate(() => { fixture.refuseScreen = 'NotAllowedError'; fixture.refuseWords = 'Permission denied by system'; });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'Your system did not let the browser share the screen');
+  await pressed(p, 'screenBtn', false);
+});
+
+test('a share that ends while it is still starting is not left switched on', async t => {
+  const p = await open(t);
+  let answer;
+  await p.route('**/api/vision', async route => {                  // her status is slow to arrive
+    await new Promise(resolve => { answer = resolve; });
+    await route.fulfill({ json: { enabled: true } });
+  });
+  await p.locator('#screenBtn').click();
+  await p.waitForFunction(() => fixture.screens.length === 1);
+  await p.evaluate(() => { const track = fixture.screens[0].getVideoTracks()[0]; track.stop(); track.dispatchEvent(new Event('ended')); });
+  answer();
+  await p.waitForTimeout(300);
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await screenSockets(p), 0, 'no socket for a share that ended before it began');
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  await p.unroute('**/api/vision');
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);   // and it can be shared again
+});
+
+test('with her eyes off the share is refused, and once the page knows it no picker opens', async t => {
+  // her status was not known at the click (the first request failed): the picker opens, then the share is refused
+  const p = await open(t, undefined, 1, false, { visionReplies: [null], vision: { enabled: false } });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'Vision is disabled');
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1);
+  await noScreens(p);
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await screenSockets(p), 0);
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  // now the page knows that her eyes are off: the next click opens no picker
+  await p.evaluate(() => { document.querySelector('.oa-toast').textContent = ''; });
+  await p.locator('#screenBtn').click();
+  await toastSays(p, 'Vision is disabled');
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'the picker did not open again');
+  await pressed(p, 'screenBtn', false);
+});
+
+test('a phone has no Share screen button; the S key shares only where the button is and never while typing', async t => {
+  const phone = await open(t, { width: 390, height: 844 }, 1, false, { noScreenShare: true });
+  assert.equal(await phone.locator('#screenBtn').isHidden(), true);
+  await phone.keyboard.press('s');
+  assert.equal(await phone.evaluate(() => fixture.screenRequests.length), 0);
+  const p = await open(t);
+  await p.locator('#sayInput').fill('s');
+  await p.locator('#sayInput').press('s');
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 0, 'typing an s shares nothing');
+  await p.locator('#lockBtn').focus();
+  await p.keyboard.press('s'); await pressed(p, 'screenBtn', true);
+  await p.keyboard.press('S'); await pressed(p, 'screenBtn', false);
+  await p.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 's', repeat: true, bubbles: true })));
+  await p.evaluate(() => document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true })));
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'a held key and Ctrl+S share nothing');
+});
+
+test('the hover text says what she sees on the screen, apart from what the camera shows', async t => {
+  const p = await open(t, undefined, 1, false, { vision: { enabled: true, description: 'a man at a desk', screen_description: 'a code editor with a Python file' } });
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  await p.waitForFunction(() => screenBtn.title === 'She sees on your screen: a code editor with a Python file', null, { timeout: 9000 });
+  await p.waitForFunction(() => camBtn.title === 'She sees: a man at a desk', null, { timeout: 9000 });
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
+  assert.equal(await p.locator('#screenBtn').getAttribute('title'), 'Share your screen — let her see it (S)');
+});
+
+test('moving her to the desktop ends the share; coming back leaves it off', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await p.route('**/api/pet/open', route => route.fulfill({ json: { ok: true } }));
+  await p.route('**/api/pet/close', route => route.fulfill({ json: { ok: true, had_session: false } }));
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
+  await p.locator('#petAway').waitFor({ state: 'visible' }); await noScreens(p);
+  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  await p.keyboard.press('s');
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'nothing is shared while she is away');
+  await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
+  await pressed(p, 'screenBtn', false);
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'the screen was not shared again on return');
+});
+
+test('the dock holds the Share screen button at every width without widening the page', async t => {
+  const p = await open(t);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  for (const [width, height] of [[1440, 900], [1039, 800], [768, 1024], [601, 800], [600, 800], [390, 844], [360, 640]]) {
+    await p.setViewportSize({ width, height });
+    const fit = await p.evaluate(() => {
+      const box = e => e.getBoundingClientRect();
+      const dock = box(document.querySelector('.u-dock'));
+      const parts = [...document.querySelectorAll('.u-dock > *')].filter(e => !e.hidden && getComputedStyle(e).display !== 'none' && box(e).width > 0);
+      const inside = parts.every(e => box(e).left >= dock.left - 0.5 && box(e).right <= dock.right + 0.5 && box(e).top >= dock.top - 0.5 && box(e).bottom <= dock.bottom + 0.5);
+      const apart = parts.every((a, i) => parts.every((b, j) => i >= j || box(a).right <= box(b).left + 0.5 || box(b).right <= box(a).left + 0.5
+        || box(a).bottom <= box(b).top + 0.5 || box(b).bottom <= box(a).top + 0.5));
+      const badge = box(screenBadge), stage = box(stageArea);
+      return { inside, apart, wide: document.documentElement.scrollWidth <= innerWidth, shown: parts.some(e => e.id === 'screenBtn'),
+        badge: badge.left >= stage.left && badge.right <= stage.right + 0.5 };
+    });
+    assert.deepEqual(fit, { inside: true, apart: true, wide: true, shown: true, badge: true }, width + 'x' + height);
   }
 });
 

@@ -337,13 +337,18 @@ supports Chinese, since her prompts are written in it (`llama3.3:70b`, for one, 
 |---|---|---|
 | Your microphone | hears you while her power is on; speech recognition runs on your PC | power and mic buttons on the Use page |
 | Your webcam (her eyes) | sees you only while you turn the camera on; a small model on your PC describes the picture, and only that description reaches her language model | the camera button on the Use page; `"vision": {"enabled": false}` in `settings.json` removes her eyes |
+| A screen you share (her eyes) | sees a screen, a window or a browser tab only while you share it; the same small model describes the picture, and only that description reaches her language model. A description can name what is on the screen (a title, a chat, a document): share only what may go to her language model | the **Share screen** button on the Use page, next to the camera, in a browser that can share a screen (a computer's; most phones' browsers cannot, and her desktop window has no such button); your browser's own "Stop sharing" ends it too |
 | Your screen and your PC (browser, files, email drafts) | only through a helper, Hermes Agent or nanoMuse, when you ask her for an errand; risky steps wait for your OK | Tools page: the helper's switch (off until you set one up) |
 | Your smart home (Zigbee plugs) | switches only plugs you paired, only after you accepted the IoT safety statement | Tools page: the IoT switch; `IoT\Setup_IoT_admin.bat` is optional, only for this |
 | Discord and Telegram | text only, through your own bot; only the user ids you allow reach her, unless you open a Discord channel to everyone in it (off until you do) | Setup → Text her |
 
-Semi-Local, the text of what you say, her memories that the turn needs and her camera's description go to OpenRouter;
-your voice and the camera pictures stay on your PC. Fully Local, without a helper and without a Discord or Telegram
-bot, nothing leaves your PC.
+Semi-Local, the text of what you say, her memories that the turn needs and the descriptions of what her camera and a
+screen you share show go to OpenRouter; your voice, the camera pictures and the screen pictures stay on your PC. Fully
+Local, without a helper and without a Discord or Telegram bot, nothing leaves your PC.
+A description of what she sees is added to what you said in that turn. So it stays in your conversation with her, and
+her memories can be written from it, like anything else you tell her. She sees through the camera or a shared
+screen only while its pictures reach her: if her page's tab stays hidden for many minutes and your browser slows it
+down, she stops seeing until you look at her page again.
 Whether OpenRouter's providers may keep that text or train on it is set in your OpenRouter account's
 [privacy settings](https://openrouter.ai/settings/privacy). Each of her models uses one fixed provider: if your settings
 rule it out, that model's replies fail until you pick another model on Setup → Brain.
@@ -489,7 +494,7 @@ The microphone and audio output selected in the web page carry over to her deskt
 for its input name, or power for the output name. A selected device that the page cannot find (unplugged, or the
 browser has not been allowed to read device names yet) moves as System default, and the page tells you; the
 selection itself stays saved. If her desktop window cannot find a named device, or finds it twice, the move fails
-and the browser session is restored. System default stays System default. The webcam switches off after a
+and the browser session is restored. System default stays System default. The webcam and a shared screen switch off after a
 successful move; bring her back and enable it again when you want to use it. Pet controls keep their softer styling.
 
 **Straight to the desktop:** double-click `Start_OpenAmika_Pet.bat` instead of `Start_OpenAmika.bat` on Windows, or run

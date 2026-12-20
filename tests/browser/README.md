@@ -12,6 +12,10 @@ The checks render the actual UI in Chromium at desktop, tablet, phone, and lands
 sizes. They exercise keyboard dismissal and focus, fullscreen and its fallback,
 saved lock and camera-preview state, reconnects, retained text, media cancellation,
 permission retry, a failed microphone start or switch, and a missing saved device.
+The Share screen checks use a canvas as the shared screen: the button's place next to the
+camera, its frames on a socket of their own (their size for a wide, a tall and a small
+screen), the camera beside it, the browser ending the share, a closed picker, her eyes
+switched off, the S key, a phone without the button, and the dock at every width.
 Browser script errors fail the checks.
 The thinking-state disconnect check uses a ready-avatar fixture to verify immediate
 busy-display cleanup, timer cancellation, and protection from old socket callbacks.
