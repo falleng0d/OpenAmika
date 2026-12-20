@@ -23,6 +23,7 @@
     <symbol id="i-flip" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 15.5-6.2L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-15.5 6.2L3 16"/><path d="M3 21v-5h5"/></symbol>
     <symbol id="i-screen" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/><path d="m9 10 3-3 3 3"/><path d="M12 7v7"/></symbol>
     <symbol id="i-screen-off" viewBox="0 0 24 24"><path d="m3 3 18 18"/><path d="M17 17H4a2 2 0 0 1-2-2V6a2 2 0 0 1 .6-1.4"/><path d="M8.5 4H20a2 2 0 0 1 2 2v9a2 2 0 0 1-.6 1.4"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-pet" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><rect x="11" y="11" width="8" height="6" rx="1"/></symbol>
     <symbol id="i-send" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></symbol>
     <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
     <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
@@ -159,6 +160,8 @@
         <button type="button" class="u-dbtn u-cam" id="camBtn" aria-pressed="false" title="Camera off — let her see you (C)"><svg class="u-i"><use href="#i-cam-off"/></svg><span class="u-sr">Camera</span></button>
         <button type="button" class="u-dbtn u-flip" id="flipBtn" hidden title="Switch to back camera"><svg class="u-i"><use href="#i-flip"/></svg><span class="u-sr">Switch camera</span></button>
         <button type="button" class="u-dbtn u-screen" id="screenBtn" aria-pressed="false" hidden title="Share your screen — let her see it (S)"><svg class="u-i"><use href="#i-screen-off"/></svg><span class="u-sr">Share screen</span></button>
+        <!-- the same move as the expand menu's "Desktop pet"; shown where her desktop window can open (use.js) -->
+        <button type="button" class="u-dbtn u-pet" id="petDockBtn" hidden title="Desktop pet — she moves onto your desktop"><svg class="u-i"><use href="#i-pet"/></svg><span class="u-sr">Desktop pet</span></button>
         <span class="u-sep"></span>
         <form id="sayForm">
           <input type="text" id="sayInput" placeholder="Type to her…" autocomplete="off" maxlength="2000" aria-label="Message">

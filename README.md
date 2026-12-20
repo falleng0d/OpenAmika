@@ -347,8 +347,9 @@ screen you share show go to OpenRouter; your voice, the camera pictures and the 
 Local, without a helper and without a Discord or Telegram bot, nothing leaves your PC.
 A description of what she sees is added to what you said in that turn. So it stays in your conversation with her, and
 her memories can be written from it, like anything else you tell her. She sees through the camera or a shared
-screen only while its pictures reach her: if her page's tab stays hidden for many minutes and your browser slows it
-down, she stops seeing until you look at her page again.
+screen only while its pictures reach her. Her page keeps sending them while its tab is in the background (checked
+in Chromium for a shared screen, with her tab hidden for seven minutes); should your browser put her tab to sleep,
+she stops seeing until you look at her page again.
 Whether OpenRouter's providers may keep that text or train on it is set in your OpenRouter account's
 [privacy settings](https://openrouter.ai/settings/privacy). Each of her models uses one fixed provider: if your settings
 rule it out, that model's replies fail until you pick another model on Setup → Brain.
@@ -473,7 +474,8 @@ She can also stand on your desktop by herself: a see-through window with only he
 programs, with her voice, lip-sync and expressions as on the Use page. Works on Windows (Microsoft Edge WebView2) and
 Linux (Qt6 WebEngine via `brain/requirements-pet.txt`, in a graphical X11 or Wayland session: **On Linux** below).
 
-**From the Use page (the easy way):** open the expand menu at the top-right of her stage and choose **Desktop pet**.
+**From the Use page (the easy way):** press the **Desktop pet** button in the dock under her, next to Share screen
+(the expand menu at the top-right of her stage has the same **Desktop pet**).
 
 1. The first time, the page asks for one install (`brain/requirements-pet.txt`): on Windows pywebview, a few
    megabytes; on Linux pywebview and Qt6 WebEngine, a one-time download of about 220 MB from PyPI that can take

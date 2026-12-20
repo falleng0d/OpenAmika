@@ -31,9 +31,10 @@ html:has(body.use-page) { background: #0e0a12; }
 .use-page::before { content: none; }                 /* no film grain over her */
 .use-page.u-big-open { overflow: hidden; }
 .use-page .oa-footer { background: var(--u-bg); border-top-color: var(--u-line); }
-/* while big, notices sit above the dock (in real fullscreen the toast lives inside the stage) */
-.u-big-open .oa-toast, .u-stage .oa-toast { bottom: calc(96px + var(--u-safe-b)); }
-@media (max-width: 600px) { .u-big-open .oa-toast, .u-stage .oa-toast { bottom: calc(136px + var(--u-safe-b)); } }
+/* while big, notices sit above the dock (in real fullscreen the toast lives inside the stage), and above a question
+   of Desktop pet that is open above the dock (--u-ask-top, set by use.js while it is open) */
+.u-big-open .oa-toast, .u-stage .oa-toast { bottom: calc(max(96px, var(--u-ask-top, 0px)) + var(--u-safe-b)); }
+@media (max-width: 600px) { .u-big-open .oa-toast, .u-stage .oa-toast { bottom: calc(max(136px, var(--u-ask-top, 0px)) + var(--u-safe-b)); } }
 .use-page :focus-visible { outline: 2px solid var(--u-accent); outline-offset: 2px; }
 .u-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .u-i { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; flex: none; }
@@ -81,6 +82,11 @@ html:has(body.use-page) { background: #0e0a12; }
 /* focus rests on this title while she is out (not on the button below it); a title is no control, so no ring */
 .u-stage .pet-away-note .big:focus-visible { outline: none; }
 .u-stage #petSetup, .u-stage #petVoice { width: min(300px, calc(100% - 32px)); }
+/* asked from the dock's Desktop pet button: the question opens above the dock, not under the stage tools */
+.u-stage .pet-setup.from-dock { top: auto; right: auto; left: 50%; transform: translateX(-50%); bottom: calc(88px + var(--u-safe-b)); }
+@media (max-width: 600px) { .u-stage .pet-setup.from-dock { bottom: calc(132px + var(--u-safe-b)); } }
+/* a dock this narrow has no room for one more button in its row: Desktop pet stays in the expand menu there */
+@media (max-width: 420px) { .u-dock .u-pet { display: none; } }
 .u-stage .pet-setup .title { font-weight: 700; }
 .u-stage .pet-setup .note { color: var(--u-muted); font-size: 13px; line-height: 1.5; }
 .u-avatar-loading {
@@ -201,7 +207,7 @@ html:has(body.use-page) { background: #0e0a12; }
   display: inline-grid; place-items: center; transition: background .2s, color .2s, border-color .2s;
 }
 .u-dbtn:hover:not(:disabled) { background: rgba(255, 255, 255, .12); }
-.u-dbtn:disabled { opacity: .35; cursor: not-allowed; }
+.u-dbtn:disabled, .u-dbtn[aria-disabled="true"] { opacity: .35; cursor: not-allowed; }
 .u-dbtn.u-power[aria-pressed="true"] { background: var(--u-accent); color: var(--u-accent-ink); border-color: transparent; }
 .u-dbtn.u-power.connecting { animation: u-blink 1s ease-in-out infinite; }
 @keyframes u-blink { 50% { opacity: .55; } }

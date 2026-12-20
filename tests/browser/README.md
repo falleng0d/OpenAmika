@@ -29,6 +29,9 @@ of page-only shortcuts and donation overlays. Both page and pet modes exercise p
 acknowledgements, forced audio stops, and provider errors. Shared-control checks preserve
 saved devices while forwarding the upstream model-unlock header. Handoff checks from the
 page cover a saved device that it cannot name, and where focus rests while she is out.
+The dock's Desktop pet button is checked beside the expand menu's entry: its place next to
+Share screen, the same hand-over, its two questions above the dock with the focus back on
+the button, and that it is not offered on another device or in her desktop window.
 
 The Setup page check (`setup-page.test.cjs`) presses the voice map's Reset and Save and checks
 what the page says when the gateway does it, refuses it, or does not answer.

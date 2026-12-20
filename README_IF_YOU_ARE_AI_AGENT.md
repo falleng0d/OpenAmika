@@ -1074,8 +1074,10 @@ computer's browser only, key **S**: the browser's picker chooses a screen, a win
 is shared, apart from the camera and together with it; its frames go to `/ws/camera?source=screen`, one JPEG a second
 with the longer side at most 1280, and `GET /api/vision` has what she sees there as `screen_description`; she sees it
 only while those frames arrive, and the camera likewise, so a tab that the browser has put to sleep shows her
-nothing; the first frame after such a gap starts her description afresh), the
-**Desktop pet** button (only in a
+nothing; the first frame after such a gap starts her description afresh; a tab that is merely hidden keeps
+sending: measured in Chromium on 2026-12-19, 30 frames in every 30 s through 7.5 minutes hidden, while a page
+without a socket fell to one timer a minute after five), the
+**Desktop pet** button (in the dock next to Share screen, and the same entry in the stage's expand menu; only in a
 browser on the PC she runs on, §8.2), model picker, the **Her helpers**
 card (jobs in flight; Approve / Deny / Answer / Stop for anything waiting on the person), the **Tool dialogue**
 card (Professional), cost and latency telemetry, the first-run wizard), **Setup** (`/setup`:
@@ -1335,7 +1337,8 @@ expressions.
   it for an OpenAmika that already runs (`--url` for another address, `--debug` for developer tools); exit 1 when
   `<url>/health` does not answer or the window fails, 2 without pywebview, WebView2 or Qt6 WebEngine, a supported OS,
   or a Linux graphical session (`DISPLAY` / `WAYLAND_DISPLAY`).
-- **From the Use page** (**Desktop pet** in the stage's top-right expand menu; `speech/pet_window.py`, loaded by
+- **From the Use page** (**Desktop pet**: the dock's button next to Share screen, or the same entry in the stage's
+  top-right expand menu; `speech/pet_window.py`, loaded by
   `speech/api.py`): her window opens on the desktop of the PC she runs on, so the button shows only when `GET
   /api/pet` answers `supported` (Windows, or Linux with `DISPLAY` or `WAYLAND_DISPLAY`) and `local`: a loopback client,
   no forwarding header (`X-Forwarded-For`, `Forwarded`, `X-Real-IP`, `Tailscale-User-Login`, …) and a `Host` of
@@ -2071,7 +2074,8 @@ serves them, `tests/browser/fixtures/limits.json`, which a Python test compares 
 discord.py in the words the service gives for its system). The Share screen button is checked with a canvas as the
 shared screen (its frames and their size, the camera beside it, the browser ending the share, a closed picker, her
 eyes switched off, a share that ends while it starts, a gateway that does not answer, a phone without the
-button). 127 tests, 2026-12-19.
+button). The dock's Desktop pet button is checked beside the expand menu's entry (its place, the same hand-over,
+its two questions above the dock, the focus, a narrow dock, where it is not offered). 134 tests, 2026-12-19.
 
 ## 11. Changing her safely
 

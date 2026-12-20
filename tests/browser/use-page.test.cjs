@@ -478,6 +478,177 @@ test('failed desktop handoff restores the session and mic without losing the dra
   await p.locator('#powerBtn').click(); await noTracks(p);
 });
 
+test('Desktop pet has its own button in the dock and makes the same move as the expand menu', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  let out = false, closes = 0;
+  const opens = [];
+  await p.route('**/api/pet', route => route.fulfill({ json: { ...localPet, running: out } }));
+  await p.route('**/api/pet/open', async route => {
+    opens.push([route.request().postDataJSON(), route.request().headers()['x-build-f-action']]);
+    out = true;
+    await route.fulfill({ json: { ok: true } });
+  });
+  await p.route('**/api/pet/close', route => { closes++; out = false; return route.fulfill({ json: { ok: true, had_session: true } }); });
+  await p.locator('#petDockBtn').waitFor({ state: 'visible' });
+  const dock = await p.evaluate(() => [...document.querySelectorAll('.u-dock > button')].filter(b => !b.hidden && getComputedStyle(b).display !== 'none').map(b => b.id));
+  assert.deepEqual(dock, ['powerBtn', 'micBtn', 'camBtn', 'screenBtn', 'petDockBtn', 'stopBtn']);
+  assert.deepEqual(await p.evaluate(() => [petDockBtn.title, petDockBtn.textContent.trim(), petDockBtn.querySelector('use').getAttribute('href')]),
+    ['Desktop pet — she moves onto your desktop', 'Desktop pet', '#i-pet']);
+  assert.equal(await p.locator('symbol#i-pet').count(), 1, 'its icon is drawn');
+  await p.locator('#powerBtn').click(); await pressed(p, 'powerBtn', true);
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  await p.locator('#sayInput').fill('Keep my draft');
+  await p.locator('#petDockBtn').click();
+  await p.locator('#petAway').waitFor({ state: 'visible' });
+  assert.deepEqual(opens, [[{ power: true, mic: false, voice_output: true, audio: { mic: '', speaker: '' } }, 'open-pet']]);
+  await noTracks(p); await noScreens(p);
+  assert.equal(await p.locator('#petDockBtn').isVisible(), false, 'not offered while she is out');
+  assert.equal(await p.locator('#petAwayTitle').evaluate(e => e === document.activeElement), true);
+  await p.locator('#petBackBtn').click();
+  await p.locator('#petAway').waitFor({ state: 'hidden' });
+  assert.equal(closes, 1);
+  await pressed(p, 'powerBtn', true);
+  assert.equal(await p.locator('#sayInput').inputValue(), 'Keep my draft');
+  assert.equal(await p.locator('#petDockBtn').evaluate(e => e === document.activeElement), true, 'the focus is back on the button that sent her');
+  // the expand menu's entry is still there and makes the same move
+  await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
+  await p.locator('#petAway').waitFor({ state: 'visible' });
+  assert.deepEqual(opens[1], opens[0]);
+  await p.locator('#petBackBtn').click();
+  await p.locator('#petAway').waitFor({ state: 'hidden' });
+  assert.equal(await p.locator('#fsBtn').evaluate(e => e === document.activeElement), true);
+});
+
+test('asked from the dock, the questions of Desktop pet open above it and give the focus back to its button', async t => {
+  for (const width of [1440, 560]) {
+    const p = await open(t, { width, height: 915 }, 1, true, { petInfo: { ...localPet, installed: false } });
+    let calls = 0;
+    await p.route('**/api/pet/open', route => { calls++; return route.fulfill({ json: { ok: true } }); });
+    const place = async () => {
+      const [box, dock, stage] = await Promise.all(['#petSetup', '.u-dock', '#stageArea'].map(s => p.locator(s).boundingBox()));
+      return { fits: box.x >= stage.x && box.x + box.width <= stage.x + stage.width, above: box.y + box.height <= dock.y,
+        centred: Math.abs(box.x + box.width / 2 - (dock.x + dock.width / 2)) < 2, top: box.y - stage.y };
+    };
+    await p.locator('#petDockBtn').click();
+    await p.locator('#petSetup').waitFor({ state: 'visible' });
+    assert.deepEqual({ ...(await place()), top: 0 }, { fits: true, above: true, centred: true, top: 0 }, 'the install note at ' + width);
+    assert.equal(await p.locator('#petInstallBtn').evaluate(el => el === document.activeElement), true);
+    await p.locator('#petDockBtn').click();                       // a second click closes the note again
+    await p.locator('#petSetup').waitFor({ state: 'hidden' });
+    await p.locator('#petDockBtn').click();
+    await p.locator('#petSetup').waitFor({ state: 'visible' });
+    await p.keyboard.press('Escape');
+    await p.locator('#petSetup').waitFor({ state: 'hidden' });
+    assert.equal(await p.locator('#petDockBtn').evaluate(el => el === document.activeElement), true);
+    await p.locator('#petDockBtn').click();
+    await p.locator('#petInstallNo').click();
+    await p.locator('#petSetup').waitFor({ state: 'hidden' });
+    assert.equal(await p.locator('#petDockBtn').evaluate(el => el === document.activeElement), true, 'Not now, at ' + width);
+    // asked from the expand menu, the note opens under the stage tools as before
+    await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
+    await p.locator('#petSetup').waitFor({ state: 'visible' });
+    assert.equal((await place()).top < 100, true, 'under the stage tools at ' + width);
+    await p.locator('#petInstallNo').click();
+    await p.locator('#petSetup').waitFor({ state: 'hidden' });
+    assert.equal(await p.locator('#fsBtn').evaluate(el => el === document.activeElement), true);
+    assert.equal(calls, 0);
+  }
+});
+
+test('asked from the dock with spoken replies off, Desktop pet asks above the dock and Cancel returns to its button', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await p.locator('#t-set').click(); await p.locator('#voiceOutToggle').uncheck();
+  let calls = 0, payload;
+  await p.route('**/api/pet/open', route => { calls++; payload = route.request().postDataJSON(); return route.fulfill({ json: { ok: true } }); });
+  await p.locator('#petDockBtn').click();
+  await p.locator('#petVoice').waitFor({ state: 'visible' });
+  const [box, dock] = await Promise.all(['#petVoice', '.u-dock'].map(s => p.locator(s).boundingBox()));
+  assert.ok(box.y + box.height <= dock.y, 'the question is above the dock');
+  assert.equal(calls, 0);
+  await p.locator('#petVoiceNo').click();
+  await p.locator('#petVoice').waitFor({ state: 'hidden' });
+  assert.equal(await p.locator('#petDockBtn').evaluate(el => el === document.activeElement), true);
+  await p.locator('#petDockBtn').click();
+  await p.locator('#petVoice').waitFor({ state: 'visible' });
+  await p.locator('#petDockBtn').click();                         // a second click closes the question again
+  await p.locator('#petVoice').waitFor({ state: 'hidden' });
+  await p.waitForTimeout(300);
+  assert.equal(await p.locator('#petVoice').isHidden(), true, 'and it stays closed');
+  assert.equal(calls, 0);
+  await p.locator('#petDockBtn').click();
+  await p.locator('#petVoiceYes').click();
+  await p.locator('#petAway').waitFor({ state: 'visible' });
+  assert.equal(calls, 1);
+  assert.equal(payload.voice_output, true);
+});
+
+test('the dock offers Desktop pet only where her desktop window can open', async t => {
+  // another device (a phone, another computer), a system without her window, and her desktop window itself
+  for (const [options, where] of [[{}, 'another device'], [{ petInfo: { supported: false, local: true } }, 'a system without her window'],
+    [{ pet: true, host: true }, 'her desktop window']]) {
+    const p = await open(t, undefined, 1, true, options);
+    const info = await p.evaluate(() => fetch('/api/pet').then(r => r.json()));
+    assert.equal(!!options.pet || !(info.supported && info.local), true, 'the gateway says so: ' + where);
+    await p.waitForTimeout(500);
+    assert.deepEqual(await p.evaluate(() => [petDockBtn.hidden, petBtn.hidden]), [true, true], where);
+  }
+});
+
+test('pressed with the keyboard, the dock\'s Desktop pet button keeps the focus while it works and when the move fails', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  let finish, asked = 0;
+  await p.route('**/api/pet/open', async route => {
+    asked++;
+    await new Promise(resolve => { finish = resolve; });
+    await route.fulfill({ json: { ok: false, reason: 'Window failed' } });
+  });
+  await p.locator('#petDockBtn').focus();
+  await p.keyboard.press('Enter');
+  await p.waitForFunction(() => petDockBtn.getAttribute('aria-disabled') === 'true');
+  assert.deepEqual(await p.evaluate(() => [petDockBtn.disabled, petDockBtn === document.activeElement, petBtn.disabled]), [false, true, true],
+    'dimmed, not switched off: the focus stays on it');
+  await p.keyboard.press('Enter');                                 // a second press meanwhile asks for nothing
+  while (!finish) await p.waitForTimeout(20);                      // her window is being asked for
+  await p.keyboard.press('Enter');
+  await p.waitForTimeout(150);
+  assert.equal(asked, 1, 'no second request while the first is open');
+  finish();
+  await toastSays(p, 'Window failed');
+  await p.waitForFunction(() => !petDockBtn.hasAttribute('aria-disabled') && !petBtn.disabled);
+  assert.equal(await p.locator('#petDockBtn').evaluate(el => el === document.activeElement), true);
+  assert.equal(await p.locator('#petAway').isHidden(), true);
+});
+
+test('a narrow dock leaves Desktop pet to the expand menu and keeps its two rows', async t => {
+  const p = await open(t, { width: 400, height: 860 }, 1, true, { petInfo: localPet });
+  await p.waitForFunction(() => !petBtn.hidden);
+  assert.equal(await p.evaluate(() => getComputedStyle(petDockBtn).display), 'none');
+  const rows = await p.evaluate(() => [powerBtn, screenBtn, stopBtn].map(b => Math.round(b.getBoundingClientRect().top)));
+  assert.equal(new Set(rows).size, 1, 'the buttons share one row: ' + rows);
+  await p.locator('#fsBtn').click();
+  assert.equal(await p.locator('#petBtn').isVisible(), true);
+});
+
+test('big, a notice that comes while a question of Desktop pet is open above the dock goes above the question', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: { ...localPet, installed: false } });
+  await p.route('**/api/pet/install', route => route.fulfill({ json: { ok: false, reason: 'The install failed in this test.' } }));
+  await p.keyboard.press('w');
+  await p.waitForFunction(() => stageArea.classList.contains('u-big'));
+  await p.locator('#petDockBtn').click();
+  await p.locator('#petSetup').waitFor({ state: 'visible' });
+  await p.locator('#petInstallBtn').click();
+  await toastSays(p, 'The install failed in this test.');
+  await p.waitForTimeout(500);
+  const [note, notice, dock] = await Promise.all(['#petSetup', '.oa-toast', '.u-dock'].map(s => p.locator(s).last().boundingBox()));
+  assert.equal(await p.locator('#petSetup').isVisible(), true);
+  assert.ok(notice.y + notice.height <= note.y, `the notice (${Math.round(notice.y + notice.height)}) ends above the note (${Math.round(note.y)})`);
+  assert.ok(note.y + note.height <= dock.y, 'the note is above the dock');
+  await p.keyboard.press('Escape');
+  await p.locator('#petSetup').waitFor({ state: 'hidden' });
+  assert.equal(await p.evaluate(() => document.documentElement.style.getPropertyValue('--u-ask-top')), '', 'closed, notices are back above the dock');
+});
+
 test('returning from the pet retries failures and notices when its native window closes', async t => {
   const p = await open(t, undefined, 1, true, { petInfo: { ...localPet, running: true } });
   await p.locator('#petAway').waitFor({ state: 'visible' });

@@ -235,13 +235,26 @@
 
   // the scene panel and the expand menu are popovers off the stage tools: one open at a time, closed by a tap on the
   // stage or Escape
+  // "Desktop pet" is asked from the expand menu or from the dock's own button: its two questions open next to the one
+  // that was pressed, and the focus goes back to it
+  let petAsked = null;           // the dock's button when the move was asked there; else the expand menu's button
+  const petTrigger = () => (petAsked && !petAsked.hidden ? petAsked : $("fsBtn"));
+  // a notice that comes while one of the two questions is open above the dock goes above the question, not over its
+  // buttons (use.css: --u-ask-top)
+  function petAskPlace(box) {
+    const above = !!box && !box.hidden && box.classList.contains("from-dock");
+    const top = above ? stageArea.getBoundingClientRect().bottom - box.getBoundingClientRect().top + 8 : 0;
+    if (above) document.documentElement.style.setProperty("--u-ask-top", Math.round(top) + "px");
+    else document.documentElement.style.removeProperty("--u-ask-top");
+  }
   function closePopovers() {
     const voiceFocused = $("petVoice").contains(document.activeElement);
     $("expandMenu").hidden = true; $("fsBtn").setAttribute("aria-expanded", "false");
     $("scenePanel").hidden = true; $("sceneBtn").setAttribute("aria-expanded", "false");
     $("petSetup").hidden = true;
     $("petVoice").hidden = true;
-    if (voiceFocused) $("fsBtn").focus();
+    petAskPlace(null);
+    if (voiceFocused) petTrigger().focus();
   }
   $("sceneBtn").addEventListener("click", () => {
     const open = $("scenePanel").hidden;
@@ -258,7 +271,7 @@
     }
   }
   stageArea.addEventListener("pointerdown", (e) => {
-    if (!e.target.closest(".u-menu, .u-panel, .u-tools")) closePopovers();
+    if (!e.target.closest(".u-menu, .u-panel, .u-tools, #petDockBtn")) closePopovers();
   });
 
   // ── lock: her position stays put — no drag, wheel or pinch moves her; on the page a finger or the wheel scrolls it ──
@@ -753,7 +766,7 @@
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
     if (key === "Escape") {
       if (!$("expandMenu").hidden || !$("scenePanel").hidden || !$("petSetup").hidden || !$("petVoice").hidden) {
-        const trigger = !$("scenePanel").hidden ? $("sceneBtn") : $("fsBtn");
+        const trigger = !$("scenePanel").hidden ? $("sceneBtn") : !$("expandMenu").hidden ? $("fsBtn") : petTrigger();
         closePopovers(); trigger.focus();
       }
       else if (camPip.classList.contains("armed")) { pipArm(false); camPip.focus(); }
@@ -1212,16 +1225,26 @@ registerProcessor('pcm-pusher', PCMPusher);`;
 
   function showPetSetup(open) {
     if (open) { closePopovers(); petSetupText(); }
+    $("petSetup").classList.toggle("from-dock", petTrigger() === $("petDockBtn"));
     $("petSetup").hidden = !open;
+    petAskPlace(open ? $("petSetup") : null);
     if (open) $("petInstallBtn").focus();
-    else if ($("petSetup").contains(document.activeElement)) $("fsBtn").focus();
+    else if ($("petSetup").contains(document.activeElement)) petTrigger().focus();
   }
 
   function showPetVoice(open) {
     if (open) closePopovers();
+    $("petVoice").classList.toggle("from-dock", petTrigger() === $("petDockBtn"));
     $("petVoice").hidden = !open;
+    petAskPlace(open ? $("petVoice") : null);
     if (open) $("petVoiceNo").focus();
-    else if ($("petVoice").contains(document.activeElement)) $("fsBtn").focus();
+    else if ($("petVoice").contains(document.activeElement)) petTrigger().focus();
+  }
+
+  // the expand menu's entry and the dock's button: one move, shown where her desktop window can open
+  const petButtons = [$("petBtn"), $("petDockBtn")];
+  function petButtonsShow() {
+    for (const button of petButtons) button.hidden = petOut || !petHere();
   }
 
   function setPetOut(out) {
@@ -1229,7 +1252,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     petOut = out;
     stageArea.classList.toggle("pet-away", out);
     $("petAway").hidden = !out;
-    $("petBtn").hidden = out || !petHere();
+    petButtonsShow();
     for (const child of stageArea.children) if (child.id !== "petAway") child.inert = out;
     if (avatar.setPaused) avatar.setPaused(out);   // nothing of her is drawn here meanwhile
     clearInterval(petTimer);
@@ -1242,7 +1265,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
       if (screenActive || screenStarting) screenStop(true);
       $("petAwayTitle").focus();                   // not the button: a stray Space or Enter must not call her back
       petTimer = setInterval(() => refreshPet(true), 2500);     // her window can also close by itself
-    } else $("fsBtn").focus();
+    } else petTrigger().focus();
     if (!wsWanted) setPowerUI("Offline", offHint());
   }
 
@@ -1250,7 +1273,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     petInfo = info;
     if (!petHere() || !info.running) setPetOut(false);
     else if (!wsWanted && !petWorking) setPetOut(true);
-    $("petBtn").hidden = petOut || !petHere();
+    petButtonsShow();
   }
 
   async function refreshPet(force) {
@@ -1300,22 +1323,30 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     if (wasOn) { connect(); if (wasMic) startMic(); }
   }
 
-  $("petBtn").addEventListener("click", async () => {
+  async function petAsk(from) {
     if (petWorking || petOut) return;
+    const dock = $("petDockBtn");
+    const again = from === dock && petAsked === dock && (!$("petSetup").hidden || !$("petVoice").hidden);
     closePopovers();
+    petAsked = from === dock ? dock : null;
+    if (again) return;                               // a second click on the dock's button closes its question again
     petWorking = true;
     $("petBtn").disabled = true;
+    dock.setAttribute("aria-disabled", "true");      // dimmed, not switched off: a switched-off button loses the focus
     try {
       const info = await refreshPet(true);
       if (!info || !petHere()) toast("Her desktop window is not available right now.", true);
       else if (!info.installed && info.installing) { showPetSetup(true); await installAndOpen(); }  // Linux: it runs on
-      else if (!info.installed) showPetSetup($("petSetup").hidden);      // a second click closes the popover again
+      else if (!info.installed) showPetSetup(true);
       else await sendToDesktop();
     } finally {
       petWorking = false;
       $("petBtn").disabled = false;
+      dock.removeAttribute("aria-disabled");
     }
-  });
+  }
+  $("petBtn").addEventListener("click", () => petAsk($("fsBtn")));
+  $("petDockBtn").addEventListener("click", () => petAsk($("petDockBtn")));
   $("sceneBtn").addEventListener("click", () => showPetSetup(false));
   $("petInstallNo").addEventListener("click", () => showPetSetup(false));
   $("petVoiceNo").addEventListener("click", () => showPetVoice(false));
