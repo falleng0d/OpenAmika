@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path, PurePosixPath
@@ -47,7 +48,7 @@ class AddressTests(unittest.TestCase):
     def test_pet_url(self):
         self.assertEqual(pet.pet_url("http://localhost:53000/"), "http://localhost:53000/use?pet=1")
 
-    def test_the_microphone_goes_to_her_own_page_only(self):
+    def test_the_microphone_and_the_camera_go_to_her_own_page_only(self):
         base = "http://localhost:53000"
         self.assertTrue(pet.same_origin("http://localhost:53000/use?pet=1", base))
         self.assertFalse(pet.same_origin("http://localhost:53001/use", base))
@@ -132,10 +133,173 @@ class GeometryTests(unittest.TestCase):
         self.assertEqual(top + height, 400 + 560)                    # same bottom edge
         self.assertEqual(left + width // 2, 1000 + 320 // 2)         # same centre line
 
+    def test_the_window_makes_room_to_one_side_only(self):
+        """The share picker needs 660x560 on the screen; her page keeps her at the side that does not move."""
+        work, need = (0, 0, 1920, 1040), (660, 560)
+        for rect, larger, place in (
+                ((1576, 456, 320, 560), (1236, 456, 660, 560), {"right": 0, "bottom": 0}),    # her usual place: to the left
+                ((10, 456, 320, 560), (10, 456, 660, 560), {"left": 0, "bottom": 0}),         # at the left edge: to the right
+                ((1700, 700, 160, 240), (1200, 380, 660, 560), {"right": 0, "bottom": 0}),    # small: up and to the left
+                ((20, 5, 160, 240), (20, 5, 660, 560), {"left": 0, "top": 0}),                # in the upper left corner
+                ((500, 100, 900, 800), (500, 100, 900, 800), {"right": 0, "bottom": 0}),      # large enough: as it is
+                ((400, 100, 320, 900), (60, 100, 660, 900), {"right": 0, "bottom": 0}),
+                ((-300, 300, 320, 560), (-300, 300, 1260, 560), {"left": 0, "bottom": 0}),    # half off the screen: the
+                ((1700, 300, 320, 560), (1160, 300, 860, 560), {"right": 0, "bottom": 0}),    # picker is in the middle
+                ((900, -300, 700, 1200), (900, 0, 700, 900), {"right": 0, "bottom": 0}),      # her head above the screen
+                ((900, 700, 700, 900), (900, 480, 700, 1120), {"right": 0, "bottom": 0}),     # her feet below it
+                ((900, -400, 700, 500), (900, 0, 700, 560), {"right": 0, "bottom": 460})):    # only her feet on it
+            self.assertEqual(pet.roomy(rect, need, work), (larger, place), rect)
+
+    def test_the_picker_is_on_the_screen_and_she_stays_where_she_stands(self):
+        """Wherever she is and however large, on two screens as on a real desk (an upright one left of the other): the
+        picker, at the top of the window in the middle, is all on her screen, and she herself has not moved."""
+        need = (990, 840)
+        for work in ((0, 0, 3840, 2088), (-2160, -768, 0, 3000), (0, 0, 1366, 900), (0, 0, 800, 600)):
+            wide, tall = min(need[0], work[2] - work[0]), min(need[1], work[3] - work[1])
+            for width, height in ((240, 360), (480, 840), (989, 1200), (990, 840), (2148, 3768)):
+                for left in range(work[0] - width + 60, work[2] - 50, 97):
+                    for top in range(work[1] - height + 60, work[3] - 50, 131):
+                        rect = (left, top, width, height)
+                        (x, y, w, h), place = pet.roomy(rect, need, work)
+                        self.assertTrue(w >= wide and h >= tall, rect)
+                        self.assertTrue(work[0] <= x + w / 2 - wide / 2 and x + w / 2 + wide / 2 <= work[2], rect)
+                        self.assertTrue(work[1] <= y and y + tall <= work[3], rect)
+                        at = (x + place["left"] if "left" in place else x + w - place["right"] - width,
+                              y + place["top"] if "top" in place else y + h - place["bottom"] - height)
+                        self.assertEqual(at, (left, top), "she stands where she stood")
+                        self.assertTrue(y <= max(top, work[1]) and y + h >= top + height, "cut only above the screen")
+                        self.assertEqual(len(place), 2)
+                        if work[2] - work[0] >= 2 * wide:                  # one side of the window did not move
+                            self.assertIn(0, (place.get("left"), place.get("right")), rect)
+                            self.assertTrue(x <= left and x + w >= left + width, "all of her is in the window")
+
+    def api_with_a_window(self, rect, scale=1.0, work=(0, 0, 1920, 1040)):
+        api, placed = pet.PetApi("http://localhost:53000"), [rect]
+        api._hwnd = 42
+        api._placed = lambda: (placed[-1], work, scale)
+        api._place = lambda to: placed.append(tuple(to))
+        api._ROOM_SETTLES_S = 0.01
+        return api, placed
+
+    def test_making_room_and_going_back(self):
+        own = (1576, 456, 320, 560)
+        api, placed = self.api_with_a_window(own)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "window.json"
+            saver = api._saver = pet.GeometrySaver(path, dict(zip(("x", "y", "width", "height"), own)), delay=60)
+            self.assertEqual(api.room(660, 560), {"right": 0, "bottom": 0})
+            self.assertEqual(placed, [own], "asking where she will be moves nothing")
+            self.assertTrue(api.make_room(660, 560))
+            self.assertEqual(placed[-1], (1236, 456, 660, 560))
+            saver.resized(660, 560)                          # pywebview reports the larger window
+            saver.moved(1236, 456)
+            self.assertFalse(api.make_room(900, 900), "one room at a time: it goes back to her own size")
+            api.zoom(1.5)                                    # the wheel does nothing meanwhile
+            self.assertEqual(len(placed), 2)
+            saver.flush()                                    # closed while the picker is open
+            self.assertFalse(path.exists(), "the larger window is not hers: it is never saved")
+            self.assertTrue(api.end_room())
+            self.assertEqual(placed[-1], own)
+            self.assertFalse(api.end_room())
+            for _ in range(200):
+                if not saver.held:
+                    break
+                time.sleep(0.01)
+            saver.moved(1500, 456)                           # she is dragged afterwards: that is hers again
+            saver.flush()
+            saver.timer.cancel()
+            self.assertEqual(json.loads(path.read_text("utf-8")), {"x": 1500, "y": 456, "width": 320, "height": 560})
+
+    def test_the_size_with_the_picker_in_it_is_never_taken_for_hers(self):
+        """pywebview reports a size change from a thread of its own, so the larger window's can come after end_room();
+        and a second picker may open before the first one's size has settled."""
+        own = (1576, 456, 320, 560)
+        api, placed = self.api_with_a_window(own)
+        api._ROOM_SETTLES_S = 0.15
+        saver = api._saver = pet.GeometrySaver(Path("never written"), dict(zip(("x", "y", "width", "height"), own)), delay=60)
+        self.assertTrue(api.make_room(660, 560) and api.end_room())
+        saver.resized(660, 560)                              # late
+        self.assertEqual(saver.geo["width"], 320)
+        self.assertTrue(api.make_room(660, 560), "at once again")
+        time.sleep(0.4)                                      # the first one's time is up
+        saver.resized(660, 560)
+        self.assertEqual(saver.geo["width"], 320)
+        self.assertTrue(api.end_room())
+        for _ in range(200):
+            if not saver.held:
+                break
+            time.sleep(0.01)
+        saver.resized(400, 700)
+        self.assertEqual(saver.geo["width"], 400, "hers again")
+        saver.timer.cancel()
+
+    def test_room_is_asked_in_the_pages_pixels(self):
+        api, placed = self.api_with_a_window((1800, 540, 480, 840), scale=1.5, work=(0, 0, 2560, 1400))
+        self.assertTrue(api.make_room(660, 560))
+        self.assertEqual(placed[-1], (1800 + 480 - 990, 540, 990, 840))
+        api, placed = self.api_with_a_window((900, -600, 990, 750), scale=1.5, work=(0, 0, 2560, 1400))
+        self.assertEqual(api.room(660, 560), {"right": 0, "bottom": 460}, "her place too, for her page's styles")
+        self.assertTrue(api.make_room(660, 560))
+        self.assertEqual(placed[-1], (900, 0, 990, 840))
+        api, placed = self.api_with_a_window((-1959, -1113, 2148, 3768), scale=1.5, work=(-2160, -768, 0, 3000))
+        self.assertTrue(api.make_room(660, 560), "large enough, but the picker would be above the screen")
+        self.assertEqual(placed[-1], (-1959, -768, 2148, 3423))
+        self.assertTrue(api.end_room())
+        self.assertEqual(placed[-1], (-1959, -1113, 2148, 3768))
+
+    def test_no_room_is_made_where_none_is_needed_or_none_can_be(self):
+        api, placed = self.api_with_a_window((100, 100, 700, 600))
+        self.assertIsNone(api.room(660, 560))
+        self.assertFalse(api.make_room(660, 560))
+        for width, height in (("wide", 560), (None, None), (0, 560), (-5, 5), (99999, 560), (float("nan"), 560)):
+            self.assertIsNone(api.room(width, height), (width, height))
+            self.assertFalse(api.make_room(width, height))
+        self.assertEqual(len(placed), 1)
+        linux = pet.PetApiLinux("http://localhost:53000")    # no picker there, so no room either
+        self.assertIsNone(linux.room(660, 560))
+        self.assertFalse(linux.make_room(660, 560) or linux.end_room())
+
     def test_zoom_limits(self):
         self.assertEqual(pet.zoomed((0, 0, 320, 560), 10, (160, 240), 1120)[3], 1120)    # the screen's height
         small = pet.zoomed((0, 0, 320, 560), 0.01, (160, 240), 1120)
         self.assertEqual(small[2:], (160, 280))                    # the narrower limit wins, the aspect stays
+
+
+class WebView2PermissionTests(unittest.TestCase):
+    """Windows: what prepare() lets WebView2 grant, with stand-ins for pythonnet's modules (runs on any system)."""
+
+    def test_her_own_page_gets_the_microphone_and_the_camera_and_nothing_else_is_answered_for_it(self):
+        class Event:
+            def __init__(self):
+                self.handlers = []
+
+            def __iadd__(self, handler):
+                self.handlers.append(handler)
+                return self
+
+        kinds = SimpleNamespace(Microphone="microphone", Camera="camera", Geolocation="place")
+        modules = {"System": SimpleNamespace(), "System.Drawing": SimpleNamespace(Size=lambda w, h: (w, h)),
+                   "Microsoft": SimpleNamespace(), "Microsoft.Web": SimpleNamespace(),
+                   "Microsoft.Web.WebView2": SimpleNamespace(),
+                   "Microsoft.Web.WebView2.Core": SimpleNamespace(CoreWebView2PermissionKind=kinds,
+                                                                  CoreWebView2PermissionState=SimpleNamespace(Allow="allow"))}
+        core = SimpleNamespace(PermissionRequested=Event())
+        webview = SimpleNamespace(CoreWebView2InitializationCompleted=Event())
+        form = SimpleNamespace(Handle=SimpleNamespace(ToInt64=lambda: 42), webview=webview)
+        base = "http://localhost:53000"
+        with mock.patch.dict(sys.modules, modules), mock.patch.object(pet, "PetTransparency", lambda form: None), \
+                mock.patch.object(pet, "_user32", lambda: SimpleNamespace(GetDpiForWindow=lambda hwnd: 144)):
+            pet.prepare(SimpleNamespace(native=form), pet.PetApi(base), base, (320, 560))
+            webview.CoreWebView2InitializationCompleted.handlers[0](SimpleNamespace(CoreWebView2=core),
+                                                                    SimpleNamespace(IsSuccess=True))
+        self.assertEqual(form.Size, (480, 840))
+        answered = []
+        for uri, kind in ((base + "/use?pet=1", "microphone"), (base + "/use?pet=1", "camera"), (base + "/use?pet=1", "place"),
+                          ("http://pages.example/", "camera"), ("http://localhost:53001/", "microphone")):
+            args = SimpleNamespace(PermissionKind=kind, Uri=uri, State="WebView2 asks")
+            core.PermissionRequested.handlers[0](None, args)
+            answered.append(args.State)
+        self.assertEqual(answered, ["allow", "allow", "WebView2 asks", "WebView2 asks", "WebView2 asks"])
 
 
 class LaunchPetTests(unittest.TestCase):
@@ -591,7 +755,7 @@ class LinuxQtBehaviorTests(unittest.TestCase):
                 self.assertEqual(form.webview.stylesheet, "background: transparent;")
                 self.assertEqual(form.webview.page().bg, (0, 0, 0, 0))
 
-                # Default pywebview handler was disconnected; strict same-origin mic only remains
+                # Default pywebview handler was disconnected; the strict same-origin rule for the two remains
                 page = form.webview.page()
                 handlers = [slot for slot, _ in page.featurePermissionRequested.connections]
                 self.assertNotIn(page.onFeaturePermissionRequested, handlers)
@@ -601,15 +765,19 @@ class LinuxQtBehaviorTests(unittest.TestCase):
                 with contextlib.redirect_stderr(said):
                     page.featurePermissionRequested.emit(url("http://localhost:53000/use?pet=1"), "audio")
                     page.featurePermissionRequested.emit(url("http://localhost:53000/use?pet=1"), "video")
+                    page.featurePermissionRequested.emit(url("http://localhost:53000/use?pet=1"), "screen")
+                    page.featurePermissionRequested.emit(url("http://localhost:53001/use?pet=1"), "video")
                     page.featurePermissionRequested.emit(url("http://localhost:53001/use?pet=1"), "audio")
                     page.featurePermissionRequested.emit(url("https://localhost:53000/use?pet=1"), "audio")
                     page.featurePermissionRequested.emit(url("http://127.0.0.1:53000/use?pet=1"), "audio")
                     page.featurePermissionRequested.emit(url("http://pages.example/use?pet=1"), "audio")
                 # pet.log names each request and her rule's answer (linux-check's pet job reads these lines)
-                refused = "refused (her window gives the microphone to her own page only)"
+                refused = "refused (her window gives the microphone and the camera to her own page only)"
                 self.assertEqual(said.getvalue().splitlines(), [
                     "pet: http://localhost:53000/use?pet=1 asked for audio: allowed",
-                    f"pet: http://localhost:53000/use?pet=1 asked for video: {refused}",
+                    "pet: http://localhost:53000/use?pet=1 asked for video: allowed",
+                    f"pet: http://localhost:53000/use?pet=1 asked for screen: {refused}",
+                    f"pet: http://localhost:53001/use?pet=1 asked for video: {refused}",
                     f"pet: http://localhost:53001/use?pet=1 asked for audio: {refused}",
                     f"pet: https://localhost:53000/use?pet=1 asked for audio: {refused}",
                     f"pet: http://127.0.0.1:53000/use?pet=1 asked for audio: {refused}",
@@ -617,7 +785,9 @@ class LinuxQtBehaviorTests(unittest.TestCase):
                 ])
                 self.assertEqual(decisions, [
                     ("http://localhost:53000/use?pet=1", "audio", "grant"),
-                    ("http://localhost:53000/use?pet=1", "video", "deny"),
+                    ("http://localhost:53000/use?pet=1", "video", "grant"),
+                    ("http://localhost:53000/use?pet=1", "screen", "deny"),
+                    ("http://localhost:53001/use?pet=1", "video", "deny"),
                     ("http://localhost:53001/use?pet=1", "audio", "deny"),
                     ("https://localhost:53000/use?pet=1", "audio", "deny"),
                     ("http://127.0.0.1:53000/use?pet=1", "audio", "deny"),
@@ -693,16 +863,21 @@ class LinuxQtBehaviorTests(unittest.TestCase):
         said = io.StringIO()
         with contextlib.redirect_stderr(said):
             for origin, ptype in (("http://localhost:53000", "perm_audio"), ("http://localhost:53000", "perm_video"),
+                                  ("http://localhost:53000", "perm_place"), ("http://pages.example", "perm_video"),
                                   ("http://127.0.0.1:53000", "perm_audio"), ("http://pages.example", "perm_audio")):
                 page.permissionRequested.emit(FakePermission(origin, ptype))
         self.assertEqual(answers, [("http://localhost:53000", "perm_audio", "grant"),
-                                   ("http://localhost:53000", "perm_video", "deny"),
+                                   ("http://localhost:53000", "perm_video", "grant"),
+                                   ("http://localhost:53000", "perm_place", "deny"),
+                                   ("http://pages.example", "perm_video", "deny"),
                                    ("http://127.0.0.1:53000", "perm_audio", "deny"),
                                    ("http://pages.example", "perm_audio", "deny")])
-        refused = "refused (her window gives the microphone to her own page only)"
+        refused = "refused (her window gives the microphone and the camera to her own page only)"
         self.assertEqual(said.getvalue().splitlines(), [
             "pet: http://localhost:53000 asked for perm_audio: allowed",
-            f"pet: http://localhost:53000 asked for perm_video: {refused}",
+            "pet: http://localhost:53000 asked for perm_video: allowed",
+            f"pet: http://localhost:53000 asked for perm_place: {refused}",
+            f"pet: http://pages.example asked for perm_video: {refused}",
             f"pet: http://127.0.0.1:53000 asked for perm_audio: {refused}",
             f"pet: http://pages.example asked for perm_audio: {refused}"])
         # Qt's enum members carry their name (PyQt6: QWebEnginePermission.PermissionType.MediaVideoCapture.name)

@@ -365,13 +365,15 @@ def _unsupported_reason() -> str:
     return 'Her desktop window is supported on Windows and Linux only.'
 
 
-def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, python=None, script=PET, name=None, wait=25.0, log=LOG) -> dict:
+def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, camera=None, python=None, script=PET,
+          name=None, wait=25.0, log=LOG) -> dict:
     """Open her window (pet.py --url base_url) and wait until her page is alive in it.
 
     power, mic: what the page that sends her there had on; her window's page takes both over once (pet.py
     PetApi.handover: no click is needed there, and nothing travels in the address). Optional audio labels travel
     in the child's environment; readiness then waits for the page to resolve and apply its own device IDs.
-    voice_output preserves the page's spoken-reply setting before the pet connects.
+    voice_output preserves the page's spoken-reply setting before the pet connects. camera is the name of the camera
+    picked on that page ("" the system's default): her window uses the same one when it is switched on there.
     On Linux, when Chromium stopped her window at its start because it found no sandbox it could use (its line in
     pet.log), she is started once more with QTWEBENGINE_DISABLE_SANDBOX=1, and pet.log says so first (SANDBOX_RETRY).
     Returns {'ok': True} ('already': True when her window was open before), or {'ok': False, 'code', 'reason'} with
@@ -400,6 +402,9 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
         command += ['--voice-output' if voice_output else '--no-voice-output']
     env = os.environ.copy()
     env.pop('AMIKA_PET_AUDIO', None)
+    env.pop('AMIKA_PET_CAMERA', None)
+    if camera is not None:
+        env['AMIKA_PET_CAMERA'] = json.dumps(str(camera))      # as JSON: "" (the system's default) says something too
     if audio is not None:
         # Device labels cross browser profiles; their private device IDs do not. Keep labels out of URLs/commands.
         env['AMIKA_PET_AUDIO'] = json.dumps(audio)

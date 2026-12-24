@@ -3,12 +3,15 @@
 The vision service keeps answering GET /api/latest with its last descriptions after the frames stop. The gateway
 must not go on adding that scene to his turns once no camera is connected, or that screen once it is not shared.
 She has one eye for each (speech/api.py _Eye), so the same rules are checked for both, and then that the two stay
-apart. The few functions involved are taken out of api.py by AST, so the speech stack (torch, funasr, FastAPI) is
-never imported.
+apart. She has two windows as well, the Use page and her desktop window: one camera and one screen for both, and what
+one of them shows her the other one can switch off. The few functions involved are taken out of api.py by AST, so the
+speech stack (torch, funasr, FastAPI) is never imported.
 """
 import ast
 import asyncio
+import functools
 import json
+import re
 import time
 import unittest
 from pathlib import Path
@@ -17,18 +20,48 @@ from types import SimpleNamespace
 SRC = (Path(__file__).resolve().parents[1] / "speech" / "api.py").read_text(encoding="utf-8")
 WANTED_DEFS = {"_Eye", "vision_suffix_for", "_vision_source", "_vision_frame_name", "_vision_feed_sources",
                "_build_vlm_prompt", "_vision_prompt_message", "_vision_queue_put", "_vision_poll_loop", "ws_camera",
-               "ws_vlm_feed", "vision_status"}
+               "ws_vlm_feed", "vision_status", "_vision_broadcast_prompt", "_vision_window", "_vision_shows",
+               "_vision_close", "_vision_take_over", "_vision_on_desktop", "_vision_desktop_changed", "vision_stop",
+               "_vision_whole_screen", "_vision_shows_her"}
 WANTED_NAMES = {"VISION_EXPIRE_SEC", "VISION_STALE_GRACE_SEC", "VISION_FRAMES_EXPIRE_SEC", "VISION_SOURCES",
                 "_vision_eyes", "_vision_lang",
                 "_vision_her_line", "_vlm_subscribers", "_VLM_PROMPT_TEMPLATES", "_VISION_SUFFIX_TEMPLATES",
-                "_VLM_SCREEN_PROMPT_TEMPLATES", "_VISION_SCREEN_SUFFIX_TEMPLATES", "_VISION_TEMPLATES"}
+                "_VLM_SCREEN_PROMPT_TEMPLATES", "_VISION_SCREEN_SUFFIX_TEMPLATES", "_VISION_TEMPLATES",
+                "_VISION_ON_DESKTOP", "_vision_desktop", "_vision_told_her", "_vision_clients", "_vision_closing",
+                "VISION_REPLACED", "VISION_STOPPED"}
 
 
 class Gone(Exception):
     """The other side of a socket has left."""
 
 
-def load():
+class Refused(Exception):
+    """FastAPI's HTTPException."""
+
+    def __init__(self, status_code, detail=""):
+        super().__init__(f"{status_code}: {detail}")
+        self.status_code = status_code
+
+
+class Ask:
+    """A page's POST: its action header, its JSON body, and whether it is the OpenAmika page's own."""
+
+    def __init__(self, body, action="stop-sharing", own=True):
+        self.body, self.headers, self.own = body, {"x-build-f-action": action}, own
+
+
+def same_origin(request, detail=""):
+    if not request.own:
+        raise Refused(403, detail)
+
+
+async def body_of(request):
+    return request.body
+
+
+@functools.lru_cache(maxsize=1)
+def pieces():
+    """The wanted parts of api.py, read out of it once (it is long, and every test loads them anew)."""
     chunks = []
     for node in ast.parse(SRC).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in WANTED_DEFS:
@@ -37,11 +70,18 @@ def load():
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             if any(getattr(t, "id", None) in WANTED_NAMES for t in targets):
                 chunks.append(ast.get_source_segment(SRC, node))
+    return compile("\n\n".join(chunks), "<speech/api.py>", "exec")
+
+
+def load():
     quiet = SimpleNamespace(info=lambda *a: None, debug=lambda *a: None)
-    scope = {"time": time, "json": json, "asyncio": asyncio, "aiohttp": None, "VLM_URL": "http://127.0.0.1:8014", "logger": quiet,
-             "WebSocket": object, "WebSocketDisconnect": Gone, "_ensure_vision_poller": lambda: None,
-             "pet_window": SimpleNamespace(is_local=lambda host, headers: True)}
-    exec("\n\n".join(chunks), scope)
+    scope = {"time": time, "json": json, "re": re, "asyncio": asyncio, "aiohttp": None, "logger": quiet,
+             "VLM_URL": "http://127.0.0.1:8014", "WebSocket": object, "WebSocketDisconnect": Gone, "Request": object,
+             "HTTPException": Refused, "_ensure_vision_poller": lambda: None,
+             "_stage_require_same_origin": same_origin, "_pet_json": body_of,
+             "pet_window": SimpleNamespace(is_local=lambda host, headers: host == "127.0.0.1", supported=lambda: True,
+                                           running=lambda: False)}
+    exec(pieces(), scope)
     return scope
 
 
@@ -227,6 +267,8 @@ class EyesFollowTheSharedScreen(_FollowsItsSource, unittest.TestCase):
 class Socket:
     """A /ws/camera client as Starlette hands it on: it sends its frames and leaves."""
 
+    headers, client = {}, SimpleNamespace(host="127.0.0.1")
+
     def __init__(self, eyes, source=None, frames=(b"frame",)):
         self.query_params = {} if source is None else {"source": source}
         self.messages = [{"type": "websocket.receive", "bytes": f} for f in frames] + [{"type": "websocket.disconnect"}]
@@ -321,9 +363,10 @@ class TwoThingsToLookAt(unittest.TestCase):
         return queue
 
     def sent(self, queue):
-        """What reached a subscriber: a frame alone, or (the message before it, the frame)."""
+        """The frames that reached a subscriber: a frame alone, or (the message before it, the frame). Her prompts
+        travel in the same queue and are left out here."""
         return [item if isinstance(item, bytes) else (json.loads(item[0]), item[1])
-                for item in (queue.get_nowait() for _ in range(queue.qsize()))]
+                for item in (queue.get_nowait() for _ in range(queue.qsize())) if not isinstance(item, str)]
 
     def test_the_camera_socket_counts_its_own_eye_and_its_frames_travel_alone_after_the_first(self):
         queue = self.subscriber()
@@ -349,14 +392,6 @@ class TwoThingsToLookAt(unittest.TestCase):
         queue = self.subscriber()
         asyncio.run(self.g["ws_camera"](Socket(self.g["_vision_eyes"], source="tv", frames=(b"one", b"two"))))
         self.assertEqual(self.sent(queue), [({"type": "frame", "source": "camera", "first": True}, b"one"), b"two"])
-
-    def test_only_the_first_client_of_a_source_starts_it_afresh(self):
-        """A second page with the same source on changes nothing for the service: what it sees there goes on."""
-        queue = self.subscriber()
-        self.screen.joined()                                # another page shares a screen already,
-        self.screen.frame()                                 # and its pictures arrive
-        asyncio.run(self.g["ws_camera"](Socket(self.g["_vision_eyes"], source="screen", frames=(b"shot",))))
-        self.assertEqual(self.sent(queue), [({"type": "frame", "source": "screen"}, b"shot")])
 
     def test_a_page_that_shares_after_one_that_sent_nothing_starts_it_afresh(self):
         """One page is connected and never sent a picture (a share that ended on its side). Then another one shares:
@@ -558,6 +593,18 @@ class TwoThingsToLookAt(unittest.TestCase):
         self.assertEqual((status["description"], status["camera_clients"], status["screen_description"],
                           status["screen_clients"]), ("", 0, "a code editor", 1))
 
+    def test_the_status_says_whose_pictures_she_sees_and_the_short_one_asks_nobody(self):
+        asked = []
+        self.g["aiohttp"] = SimpleNamespace(ClientSession=lambda timeout=None: asked.append(1) or (_ for _ in ()).throw(OSError()),
+                                            ClientTimeout=lambda total: None)
+        self.g["_vision_clients"].update(camera=(object(), "k3j9x1", False), screen=(object(), "", True))
+        status = asyncio.run(self.g["vision_status"](brief=True))
+        self.assertEqual((status["camera_by"], status["screen_by"], status["enabled"], status["service"], asked),
+                         ("k3j9x1", "", True, None, []), "a window without a name shows her something too")
+        self.g["_vision_clients"].clear()
+        status = asyncio.run(self.g["vision_status"]())
+        self.assertEqual((status["camera_by"], status["screen_by"], asked), (None, None, [1]))
+
     def test_nothing_but_the_eye_itself_writes_a_description(self):
         tree = ast.parse(SRC)
         funcs = {n.name: ast.get_source_segment(SRC, n) for n in tree.body
@@ -565,6 +612,301 @@ class TwoThingsToLookAt(unittest.TestCase):
         writers = [name for name, src in funcs.items()
                    if any(".desc =" in line or ".desc_ts =" in line or ".frame_ts =" in line for line in src.splitlines())]
         self.assertEqual(writers, ["_Eye"])
+
+
+class Window:
+    """A /ws/camera client that stays: one of her windows with its camera or its share on. The test sends its frames;
+    a close by the gateway ends it, as a browser answers one."""
+
+    def __init__(self, source, by=None, stuck=False, surface=None, host="127.0.0.1"):
+        words = {"source": source, "by": by, "surface": surface}
+        self.query_params = {name: value for name, value in words.items() if value is not None}
+        self.client, self.headers = SimpleNamespace(host=host), {}
+        self.incoming, self.closed, self.stuck = asyncio.Queue(), None, stuck
+
+    async def accept(self):
+        pass
+
+    async def receive(self):
+        return await self.incoming.get()
+
+    async def close(self, code=1000, reason=""):
+        self.closed = (code, reason)
+        if self.stuck:                                      # a browser that went away without a word
+            raise RuntimeError("the connection is gone")
+        self.incoming.put_nowait({"type": "websocket.disconnect"})
+
+    async def show(self, *frames):
+        for frame in frames:
+            self.incoming.put_nowait({"type": "websocket.receive", "bytes": frame})
+        await settled()
+
+
+async def settled():
+    """Everything that can run now has run."""
+    for _ in range(12):
+        await asyncio.sleep(0)
+
+
+class OneOfEachForHerTwoWindows(unittest.IsolatedAsyncioTestCase):
+    """The Use page and her desktop window can both show her a camera and a screen. She has one description for each,
+    so there is one camera and one screen at a time: the newest. The window before it is told, and either window can
+    switch off what the other one shows her."""
+
+    def setUp(self):
+        self.g = load()
+        self.queue = asyncio.Queue(maxsize=50)
+        self.g["_vlm_subscribers"].append((object(), self.queue, frozenset({"camera", "screen"})))
+        self.camera, self.screen = self.g["_vision_eyes"]["camera"], self.g["_vision_eyes"]["screen"]
+        self.tasks = []
+
+    async def asyncTearDown(self):
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+    async def connect(self, source, by=None, **how):
+        window = Window(source, by, **how)
+        self.tasks.append(asyncio.create_task(self.g["ws_camera"](window)))
+        await settled()
+        return window
+
+    def frames(self):
+        out = [self.queue.get_nowait() for _ in range(self.queue.qsize())]
+        return [item if isinstance(item, bytes) else (json.loads(item[0]).get("first", False), item[1])
+                for item in out if not isinstance(item, str)]
+
+    async def status(self):
+        status = await self.g["vision_status"](brief=True)
+        return {k: status[k] for k in ("camera_by", "camera_clients", "screen_by", "screen_clients")}
+
+    async def test_the_newest_window_shows_her_the_screen_and_the_one_before_is_told(self):
+        page = await self.connect("screen", "page1")
+        await page.show(b"a", b"b")
+        self.screen.take("a spreadsheet")
+        self.assertEqual((self.screen.fresh(), await self.status()),
+                         ("a spreadsheet", {"camera_by": None, "camera_clients": 0, "screen_by": "page1", "screen_clients": 1}))
+        pet = await self.connect("screen", "pet2")
+        self.assertEqual(self.screen.fresh(), "", "what the page showed her is over at once")
+        self.assertEqual(page.closed[0], self.g["VISION_REPLACED"])
+        await pet.show(b"c", b"d")
+        self.screen.take("a spreadsheet")                   # the service has not seen the new picture yet
+        self.assertEqual(self.screen.fresh(), "")
+        self.screen.take("a chat window")
+        self.assertEqual(self.screen.fresh(), "a chat window")
+        self.assertEqual(self.frames(), [(True, b"a"), (False, b"b"), (True, b"c"), (False, b"d")],
+                         "the new window's first picture starts the screen afresh for the vision service")
+        self.assertEqual(await self.status(), {"camera_by": None, "camera_clients": 0, "screen_by": "pet2", "screen_clients": 1})
+
+    async def test_pictures_of_the_window_before_no_longer_count(self):
+        page = await self.connect("screen", "page1", stuck=True)      # its close is not answered: it goes on sending
+        await page.show(b"a")
+        pet = await self.connect("screen", "pet2")
+        await page.show(b"late")
+        await pet.show(b"c")
+        self.assertEqual(self.frames(), [(True, b"a"), (True, b"c")])
+        self.assertEqual((await self.status())["screen_by"], "pet2")
+        page.incoming.put_nowait({"type": "websocket.disconnect"})    # it leaves at last: nothing changes for the other
+        await settled()
+        self.screen.take("a chat window")
+        self.assertEqual((self.screen.fresh(), (await self.status())["screen_by"]), ("a chat window", "pet2"))
+
+    async def test_nothing_is_seen_any_more_when_the_newest_leaves_though_the_one_before_hangs(self):
+        """A phone showed her its camera and fell asleep; the PC's camera took its place and is switched off."""
+        for source in ("camera", "screen"):
+            self.setUp()
+            eye = self.g["_vision_eyes"][source]
+            phone = await self.connect(source, "phone1", stuck=True)
+            await phone.show(b"a")
+            page = await self.connect(source, "page1")
+            await page.show(b"b", b"c")
+            eye.take("a cat")                               # what the phone showed her last
+            eye.take("a man at a desk")
+            self.assertEqual(eye.fresh(), "a man at a desk")
+            page.incoming.put_nowait({"type": "websocket.disconnect"})
+            await settled()
+            status = await self.status()
+            self.assertEqual((status[f"{source}_by"], status[f"{source}_clients"]), (None, 1), "the phone still hangs")
+            self.assertEqual((eye.fresh(), self.g["vision_suffix_for"]("hello")), ("", ""), "she sees nothing at once")
+
+    async def test_a_camera_and_a_screen_are_not_in_each_others_way(self):
+        page = await self.connect("camera", "page1")
+        pet = await self.connect("screen", "pet2")
+        await page.show(b"face", b"face 2")
+        await pet.show(b"shot")
+        self.assertEqual((page.closed, pet.closed), (None, None))
+        self.assertEqual(self.frames(), [(True, b"face"), b"face 2", (True, b"shot")])
+        self.assertEqual(await self.status(), {"camera_by": "page1", "camera_clients": 1, "screen_by": "pet2", "screen_clients": 1})
+
+    async def test_either_window_switches_off_what_the_other_one_shows_her(self):
+        for source in ("camera", "screen"):
+            self.setUp()
+            eye, page = self.g["_vision_eyes"][source], await self.connect(source, "page1", stuck=source == "screen")
+            await page.show(b"a")
+            eye.take("a man at a desk")
+            self.assertEqual(eye.fresh(), "a man at a desk")
+            answer = await self.g["vision_stop"](Ask({"source": source}))
+            self.assertEqual(answer, {"ok": True, "source": source, "stopped": True})
+            self.assertEqual((eye.fresh(), self.g["vision_suffix_for"]("hello")), ("", ""), "she is blind there at once")
+            self.assertIsNone((await self.status())[f"{source}_by"])
+            await page.show(b"late")                        # a window that has not heard it yet
+            self.assertEqual(page.closed[0], self.g["VISION_STOPPED"])
+            self.assertEqual([f for f in self.frames() if f == b"late" or f[1] == b"late"], [])
+            answer = await self.g["vision_stop"](Ask({"source": source}))
+            self.assertEqual(answer, {"ok": True, "source": source, "stopped": False}, "nothing is on there any more")
+
+    async def test_only_her_own_page_switches_anything_off(self):
+        page = await self.connect("screen", "page1")
+        await page.show(b"a")
+        for request, status in ((Ask({"source": "screen"}, own=False), 403), (Ask({"source": "screen"}, action="open-pet"), 403),
+                                (Ask({"source": "tv"}), 400), (Ask({}), 400), (Ask({"source": ["screen"]}), 400)):
+            with self.assertRaises(Refused) as caught:
+                await self.g["vision_stop"](request)
+            self.assertEqual(caught.exception.status_code, status)
+        self.assertEqual((page.closed, (await self.status())["screen_by"]), (None, "page1"))
+
+    async def test_a_window_names_itself_in_a_few_letters(self):
+        name = self.g["_vision_window"]
+        self.assertEqual([name(v) for v in ("k3j9x1", "A-b_9", None, "", "x" * 33, "a b", "<b>", "a\n")],
+                         ["k3j9x1", "A-b_9", "", "", "", "", "", ""])
+        unnamed = await self.connect("camera")
+        self.assertEqual((await self.status())["camera_by"], "")
+        unnamed.incoming.put_nowait({"type": "websocket.disconnect"})
+        await settled()
+        self.assertEqual(await self.status(), {"camera_by": None, "camera_clients": 0, "screen_by": None, "screen_clients": 0})
+
+
+class SheStandsOnTheSharedDesktop(unittest.TestCase):
+    """While her desktop window is open, a shared screen can show her too. Her eyes are asked to leave her out, and a
+    turn says that the figure can be she herself; without her window, without a screen, or with pictures that cannot
+    show her, not a word of it: a character in them is somebody else."""
+
+    def setUp(self):
+        self.g, self.open, self.asked = load(), True, 0
+        self.g["pet_window"].running = self.running
+
+    def running(self):
+        self.asked += 1
+        return self.open
+
+    def share(self, **how):
+        eye = self.g["_vision_eyes"]["screen"]
+        self.g["_vision_take_over"]("screen", Window("screen", "page1", **how))
+        eye.joined()
+        eye.frame()
+        eye.take("a code editor")
+
+    def test_her_eyes_leave_her_out_of_the_screen_and_only_there(self):
+        for lang, words in (("ENGLISH", "that is only you"), ("CHINESE", "那只是你自己"), ("JAPANESE", "あなた自身")):
+            self.setUp()
+            self.g["_vision_lang"] = lang
+            self.share()
+            there = json.loads(self.g["_vision_prompt_message"]())
+            self.assertIn(words, there["prompts"]["screen"], lang)
+            self.assertNotIn(words, there["prompt"], lang)
+            self.open, self.g["_vision_desktop"] = False, (0.0, False)
+            away = json.loads(self.g["_vision_prompt_message"]())
+            self.assertNotIn(words, away["prompts"]["screen"], lang)
+            self.assertEqual((there["with_her"], away["with_her"]), (["screen"], []), "so does the vision service")
+            self.assertEqual(there["prompts"]["screen"].replace(self.g["_VISION_ON_DESKTOP"][lang][0], ""), away["prompts"]["screen"])
+            for text in (there["prompts"]["screen"], away["prompts"]["screen"]):
+                self.assertNotIn("{", text)
+                self.assertNotIn("  ", text)
+
+    def test_a_turn_says_that_the_figure_can_be_her(self):
+        for lang, words in (("ENGLISH", "you stand on that desktop yourself"), ("CHINESE", "那就是你"), ("JAPANESE", "それはあなたです")):
+            self.setUp()
+            self.g["_vision_lang"] = lang
+            self.assertEqual(self.g["vision_suffix_for"]("hello"), "", "nothing is shared")
+            self.share()
+            suffix = self.g["vision_suffix_for"]("hello")
+            self.assertLess(suffix.index("a code editor"), suffix.index(words), lang)
+            self.open, self.g["_vision_desktop"] = False, (0.0, False)
+            self.assertNotIn(words, self.g["vision_suffix_for"]("hello"), lang)
+
+    def test_pictures_that_cannot_show_her_say_nothing_of_it(self):
+        """The characters of a game in a shared window, or on another PC's screen, are not she."""
+        for how, she in (({"surface": "monitor"}, True), ({"surface": ""}, True), ({}, True),       # Firefox says nothing
+                         ({"surface": "window"}, False), ({"surface": "browser"}, False),
+                         ({"surface": "monitor", "host": "100.101.102.103"}, False)):
+            self.setUp()
+            self.g["_vision_lang"] = "ENGLISH"
+            self.share(**how)
+            message = json.loads(self.g["_vision_prompt_message"]())
+            self.assertEqual(("that is only you" in message["prompts"]["screen"], message["with_her"]),
+                             (she, ["screen"] if she else []), how)
+            self.assertEqual("you stand on that desktop yourself" in self.g["vision_suffix_for"]("hello"), she, how)
+
+    def test_a_camera_alone_says_nothing_of_it(self):
+        self.g["_vision_take_over"]("camera", Window("camera", "page1"))
+        eye = self.g["_vision_eyes"]["camera"]
+        eye.joined()
+        eye.frame()
+        eye.take("a man at a desk")
+        self.assertEqual((self.g["vision_suffix_for"]("hello"), self.asked), ("（你在视频中看到：a man at a desk）", 0))
+        self.assertEqual((json.loads(self.g["_vision_prompt_message"]())["with_her"], self.asked), ([], 0))
+
+    def test_her_window_is_asked_for_now_and_then_not_every_time(self):
+        for _ in range(20):
+            self.g["_vision_on_desktop"]()
+        self.assertEqual(self.asked, 1)
+        when, there = self.g["_vision_desktop"]
+        self.g["_vision_desktop"] = (when - 2.1, there)
+        self.open = False
+        self.assertFalse(self.g["_vision_on_desktop"]())
+        self.g["pet_window"].supported = lambda: False      # a system without her window: nothing is asked
+        self.g["_vision_desktop"] = (0.0, False)
+        self.assertFalse(self.g["_vision_on_desktop"]())
+        self.assertEqual(self.asked, 2)
+
+    def test_her_eyes_hear_of_it_when_her_window_is_closed_or_opened_out_there(self):
+        """With its own X, or with pet.py: no request says so, and she may not say a word for a long time."""
+        queue, told, later = asyncio.Queue(maxsize=50), [], [True, False, False, True]
+        self.g["_vlm_subscribers"].append((object(), queue, frozenset({"screen"})))
+        self.share()
+
+        class Session:
+            __init__ = lambda self, timeout=None: None
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *error):
+                return False
+
+            def get(self, url):
+                raise OSError("the vision service is down")
+
+        async def pause(seconds):
+            told.append([json.loads(queue.get_nowait())["with_her"] for _ in range(queue.qsize())])
+            if not later:
+                raise asyncio.CancelledError()
+            self.open, self.g["_vision_desktop"] = later.pop(0), (0.0, False)
+
+        self.g["aiohttp"] = SimpleNamespace(ClientSession=Session, ClientTimeout=lambda total: None)
+        self.g["asyncio"] = SimpleNamespace(sleep=pause)
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(self.g["_vision_poll_loop"]())
+        self.assertEqual(told, [[["screen"]], [], [[]], [], [["screen"]]], "once at each change")
+
+    def test_her_eyes_hear_of_it_when_her_window_opens_and_when_a_screen_is_shared(self):
+        queue = asyncio.Queue(maxsize=3)
+        self.g["_vlm_subscribers"].append((object(), queue, frozenset({"camera", "screen"})))
+        self.g["_vision_lang"], self.open = "ENGLISH", False
+        self.g["_vision_on_desktop"]()                      # a moment ago she was not there
+        self.share()
+        self.open = True
+        self.g["_vision_desktop_changed"]()
+        self.assertIn("that is only you", json.loads(queue.get_nowait())["prompts"]["screen"])
+        self.g["_vision_clients"].clear()
+        asyncio.run(self.g["ws_camera"](Socket(self.g["_vision_eyes"], frames=(b"face",))))
+        self.assertIsInstance(queue.get_nowait(), tuple, "a camera needs no new prompt")
+        asyncio.run(self.g["ws_camera"](Socket(self.g["_vision_eyes"], source="screen", frames=(b"shot",))))
+        self.assertIn("that is only you", json.loads(queue.get_nowait())["prompts"]["screen"])
+        self.assertEqual(queue.get_nowait()[1], b"shot", "the prompt goes before the first picture")
+        self.g["VLM_URL"] = ""                              # her eyes are off: nobody to tell
+        self.g["_vision_desktop_changed"]()
+        self.assertTrue(queue.empty())
 
 
 if __name__ == "__main__":

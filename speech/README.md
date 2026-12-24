@@ -88,6 +88,15 @@ carries the `Origin` of a page under another name; without a proxy in front of h
   shows her nothing. `/ws/vlm_feed` (the frames and her
   spoken lines) opens only for a caller on this PC itself: a loopback caller, no forwarding header, a local `Host`.
   That is the vision service, and her own pages opened on this PC pass it too; never a device over Tailscale.
+  Her eyes belong to the gateway, not to a tab or a session: what a tab shows her goes on while she is in her desktop
+  window. One client per source: a newer one takes over and the one before is closed with code 4001; its last frames
+  no longer count. `&by=<name>` (1 to 32 letters, digits, `_` or `-`) names the window that shows her something;
+  `/api/vision` has it as `camera_by` and `screen_by` (`""`: a client without a name, null: nobody), and `?brief=1`
+  leaves out the question to the vision service. `&surface=` says what is shared (`monitor`, `window`, `browser`, the
+  browser's `displaySurface`): on a whole screen of this PC she can stand herself, in her desktop window, and then her
+  prompts say so and `prompt_update` has `"with_her": ["screen"]`. `POST /api/vision/stop` (`X-Build-F-Action: stop-sharing`,
+  `{"source": "camera"|"screen"}`, the page's own origin) switches a source off wherever it runs, which closes that
+  client with code 4002.
 - `/api/build_f/*`: proxies to the brain (status, models, persona, tools, memory wipe/reset, the conversation
   settings: silence remarks, "Skip what she just said", her voice's timeouts); changes require the page's own origin.
   Saving the Tools page's settings, **Test** and **Start** (`tools/config`, `tools/test`,

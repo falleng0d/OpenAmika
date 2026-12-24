@@ -33,7 +33,7 @@ printf '::endgroup::\n'
 XDG_RUNTIME_DIR=$(mktemp -d /tmp/xdg-run.XXXXXX)
 chmod 0711 "$XDG_RUNTIME_DIR"
 export XDG_RUNTIME_DIR DISPLAY=:99 LIBGL_ALWAYS_SOFTWARE=1
-# Chromium's fake microphone: something for getUserMedia to open, while who may have it is still asked
+# Chromium's fake microphone and camera: something for getUserMedia to open, while who may have them is still asked
 export QTWEBENGINE_CHROMIUM_FLAGS=--use-fake-device-for-media-stream
 
 Xvfb :99 -screen 0 1280x800x24 -nolisten tcp +extension Composite +extension RANDR >"$out/xvfb.log" 2>&1 &

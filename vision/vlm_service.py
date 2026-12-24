@@ -11,7 +11,8 @@ The feed carries two kinds of pictures (SOURCES): the camera's, and a screen the
 A frame is the camera's unless the message right before it was {"type":"frame","source":"screen"};
 with "first": true in that message the source has just come on: what was seen there before is
 forgotten, and this frame is described whatever it shows.
-"prompt_update" brings the camera's prompt ("prompt") and the screen's ("prompts": {"screen": ...}).
+"prompt_update" brings the camera's prompt ("prompt") and the screen's ("prompts": {"screen": ...}), and
+"with_her" names the sources whose pictures can show her herself (["screen"]: she stands on the shared desktop).
 Each kind has its own newest frame, its own change gate and its own description: "description" is
 what the camera shows and "screen" what the shared screen shows. With both on, they take turns on
 the GPU. A screen is mostly small things, so its frames stay larger and get a larger pixel budget,
@@ -169,9 +170,18 @@ DEFAULT_PROMPTS = {"camera": DEFAULT_PROMPT_ZH, "screen": DEFAULT_SCREEN_PROMPT_
 # block cursor, which reach 3 to 5 in one tile) is a new picture at most every "small_s" seconds, so that a pointer
 # that keeps moving does not keep the GPU busy. And a slow second look: after "again_s" seconds any change of
 # "again_tile" or more counts, so a single typed word is seen a little later and a still screen costs nothing.
+# While she stands on the shared desktop herself (her desktop window; the gateway says so, State.with_her), a part of
+# the screen that never rests is no news either: she breathes, blinks and gestures, 5 to 10 tiles, always the same 11,
+# which made every second a new picture of a desktop on which nothing happened. So a tile that changed by "step" or
+# more in at least half of the last "steps" pictures, from one to the next, is restless (InferenceLoop._step), and
+# restless tiles count neither as many nor as a small change: the slow second look sees them. Two cases are left as
+# they were: up to "few" of them (a line being typed, a caret, the pointer: small changes, every "small_s"), and more
+# than "most" (a film, a game, scrolling: the picture itself). Between "part" and "most" (a player in a page) they
+# count as a small change.
 GATES = {"camera": {"size": (64, 48)},
          "screen": {"size": (160, 90), "tiles": (16, 9), "tile": 2.5, "many": 6, "small_s": 4.0,
-                    "again_s": 10.0, "again_tile": 0.4}}
+                    "again_s": 10.0, "again_tile": 0.4,
+                    "restless": {"steps": 6, "known": 4, "step": 1.2, "few": 4, "part": 24, "most": 57}}}
 
 
 def image_patches(inputs) -> Optional[int]:
@@ -368,6 +378,7 @@ class State:
         self.running = False
         self._timestamps: deque = deque(maxlen=120)
         self.prompts: dict = {source: None for source in SOURCES}  # live prompts from the gateway
+        self.with_her: frozenset = frozenset()  # the sources whose pictures can show her herself, as the gateway says
         self.epochs = {source: 0 for source in SOURCES}            # how often each source came on (restart)
         self.feed_connected = False
         self.frames_seen = 0
@@ -454,6 +465,8 @@ class FeedSubscriber:
             for source in SOURCES:
                 if source != "camera" and prompts.get(source):
                     self._state.set_prompt(str(prompts[source]), source)
+            with_her = msg.get("with_her") if isinstance(msg.get("with_her"), list) else []
+            self._state.with_her = frozenset(source for source in SOURCES if source in with_her)
         elif msg.get("type") == "frame":
             self._next_source = msg.get("source") if msg.get("source") in SOURCES else "camera"
             self._next_first = msg.get("first") is True
@@ -555,6 +568,8 @@ class InferenceLoop:
         self._last_sig: dict = {}
         self._looked: dict = {}                 # source -> when its last picture went to the model (time.monotonic)
         self._failed: set = set()               # sources whose last description failed on the GPU: looked at again
+        self._before: dict = {}                 # source -> (its newest frame, that frame's signature)
+        self._steps: dict = {}                  # source -> which tiles changed from one frame to the next, the last few
         self._epochs: dict = {}                 # source -> the epoch its change gate belongs to
 
     def start(self):
@@ -567,28 +582,70 @@ class InferenceLoop:
         small = cv2.resize(rgb, GATES[source]["size"], interpolation=cv2.INTER_AREA)
         return cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
 
+    @staticmethod
+    def _tiles(sig, other, gate):
+        """The mean difference of two signatures in each tile of the gate, or None when it has no tiles that fit."""
+        import numpy as np
+        if not gate.get("tiles") or sig.shape != other.shape:
+            return None
+        cols, rows = gate["tiles"]
+        height, width = sig.shape
+        if height % rows or width % cols:
+            return None
+        diff = np.abs(sig.astype("int16") - other.astype("int16"))
+        return diff.reshape(rows, height // rows, cols, width // cols).mean(axis=(1, 3))
+
+    def _step(self, rgb, source: str):
+        """The signature of a source's newest frame. A frame that was not looked at before also says which tiles have
+        changed since the one before it (GATES "restless")."""
+        before = self._before.get(source)
+        if before is not None and before[0] is rgb:
+            return before[1]                    # the same frame again: only time has passed
+        sig = self._signature(rgb, source)
+        self._before[source] = (rgb, sig)
+        rule = GATES[source].get("restless")
+        if rule and before is not None:
+            tiles = self._tiles(sig, before[1], GATES[source])
+            if tiles is None:                   # a screen of another shape: nothing of the old one counts
+                self._steps.pop(source, None)
+            else:
+                self._steps.setdefault(source, deque(maxlen=rule["steps"])).append(tiles >= rule["step"])
+        return sig
+
+    def _restless(self, source: str):
+        """The tiles of a source that never rest, and what a change in them counts as: "small" or "none" (GATES).
+        None when no tile is treated apart, and always where she cannot be in the picture."""
+        import numpy as np
+        rule, steps = GATES[source].get("restless"), self._steps.get(source)
+        if not rule or source not in self._state.with_her or steps is None or len(steps) < rule["known"]:
+            return None
+        restless = np.stack(steps).mean(axis=0) >= 0.5
+        count = int(restless.sum())
+        if count <= rule["few"] or count > rule["most"]:
+            return None
+        return restless, "none" if count <= rule["part"] else "small"
+
     def _frame_new(self, sig, source: str = "camera") -> bool:
         """Is this picture new against the last one of its source that went to the model? (GATES)"""
         import numpy as np
         last = self._last_sig.get(source)
         if last is None or last.shape != sig.shape:
             return True
-        diff = np.abs(sig.astype("int16") - last.astype("int16"))
-        if float(diff.mean()) >= self.change_threshold:
-            return True
         gate = GATES[source]
-        if not gate.get("tiles"):
-            return False
-        cols, rows = gate["tiles"]
-        height, width = diff.shape
-        if height % rows or width % cols:
-            return False
-        tiles = diff.reshape(rows, height // rows, cols, width // cols).mean(axis=(1, 3))
-        changed = int((tiles >= gate["tile"]).sum())
+        tiles = self._tiles(sig, last, gate)
+        if tiles is None:
+            diff = np.abs(sig.astype("int16") - last.astype("int16"))
+            return float(diff.mean()) >= self.change_threshold
+        apart = self._restless(source)
+        calm = tiles if apart is None else np.where(apart[0], 0.0, tiles)
+        if float(calm.mean()) >= self.change_threshold:
+            return True
+        changed = int((calm >= gate["tile"]).sum())
         if changed >= gate["many"]:
             return True
         waited = time.monotonic() - self._looked.get(source, 0.0)
-        if changed and waited >= gate["small_s"]:
+        small = changed or (apart is not None and apart[1] == "small" and bool((tiles >= gate["tile"]).any()))
+        if small and waited >= gate["small_s"]:
             return True
         return float(tiles.max()) >= gate["again_tile"] and waited >= gate["again_s"]
 
@@ -622,12 +679,15 @@ class InferenceLoop:
                 self._failed.discard(source)
             # the source came on again, or its last description failed: its next frame is new, whatever it shows
             if self._epochs.get(source) != epoch or failed:
+                if self._epochs.get(source) != epoch:
+                    self._before.pop(source, None)      # another screen: what never rested on the last one is over
+                    self._steps.pop(source, None)
                 self._epochs[source] = epoch
                 self._last_sig.pop(source, None)
             rgb = self._feed.get_frame_np(source)
             if rgb is None:
                 continue
-            sig = self._signature(rgb, source)
+            sig = self._step(rgb, source)
             if not self._frame_new(sig, source):
                 continue
             prompt = self._state.get_prompt(self._prompts[source], source)

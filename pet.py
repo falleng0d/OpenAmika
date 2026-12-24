@@ -22,11 +22,14 @@ Edge WebView2 on Windows or Qt6 WebEngine (Chromium) on Linux, through pywebview
     envs/brain/bin/python -m pip install -r brain/requirements-pet.txt              (Linux)
 
 Drag her to move the window; the mouse wheel over her makes it bigger or smaller; hover over her for the bar (power,
-microphone, full page, close). Her voice and your microphone use the page's dialog socket, one session at a time: the
-"full page" button closes this window before it opens the page in your browser. The window may use the microphone for
-its own page only. Its position and size are kept in logs/pet-window/window.json, next to its own webview profile
-(logs/pet-window/webview). Exit code 0 when the window was closed; 1 when OpenAmika does not answer at the address (or
-the window failed); 2 without pywebview, WebView2/Qt6 WebEngine, or a graphical session.
+microphone, camera, share screen, full page, close). Her voice and your microphone use the page's dialog socket, one
+session at a time: the "full page" button closes this window before it opens the page in your browser. The window may
+use the microphone and the camera for its own page only. What the camera or a shared screen shows her in the browser
+goes on while she is out here, and the bar shows and stops that too. Sharing a screen from this window is Windows'
+(WebView2 draws its picker inside the window, which makes room for it: PetApi.make_room); Qt WebEngine has no picker,
+so on Linux a screen is shared from the Use page. Its position and size are kept in logs/pet-window/window.json, next
+to its own webview profile (logs/pet-window/webview). Exit code 0 when the window was closed; 1 when OpenAmika does not
+answer at the address (or the window failed); 2 without pywebview, WebView2/Qt6 WebEngine, or a graphical session.
 
 The web UI opens and closes this window too: the Use page's "Desktop pet" button and its "Bring her back here"
 (speech/pet_window.py). While the window lives it holds a named Windows event on Windows, or on Linux a Unix socket in
@@ -126,7 +129,8 @@ def instance_name(root=ROOT) -> str:
 
 
 def same_origin(url: str, base: str) -> bool:
-    """True when url is on base's scheme, host and port (the only page this window grants the microphone to)."""
+    """True when url is on base's scheme, host and port (the only page this window grants the microphone and the camera
+    to)."""
     try:
         a, b = urlsplit(url), urlsplit(base)
         return (a.scheme, a.hostname, a.port or 0) == (b.scheme, b.hostname, b.port or 0) and bool(a.hostname)
@@ -140,7 +144,8 @@ def permission_line(origin, kind, granted: bool) -> str:
     name), so the log says which device a page wanted, whose page it was, and what her window answered."""
     name = getattr(kind, 'name', None) or str(kind)
     return (f'pet: {origin or "a page"} asked for {name}: '
-            + ('allowed' if granted else 'refused (her window gives the microphone to her own page only)'))
+            + ('allowed' if granted
+               else 'refused (her window gives the microphone and the camera to her own page only)'))
 
 
 def qt_packages_installed() -> bool:
@@ -215,6 +220,35 @@ def zoomed(rect: tuple, factor: float, min_size: tuple, max_height: int) -> tupl
     return left + (width - new_w) // 2, top + height - new_h, new_w, new_h
 
 
+def roomy(rect: tuple, need: tuple, work: tuple) -> tuple:
+    """The window for WebView2's share picker, and where she is in it. The picker is drawn at the top of the window, in
+    the middle, and all of it, `need` (width, height), has to be on the screen's `work` area (left, top, right, bottom).
+
+    rect (left, top, width, height) stays as it is when it has that already. Else it grows to one side only, to the left
+    and upwards where that does it (she usually stands at the right edge), else the other way. Of a window that reaches
+    above the screen that part is left out: the picker would be up there, where nobody sees it.
+
+    Returns the window's rectangle and her place in it, {side: px from that side of the window}: 0 from the side that
+    did not move. Only on a screen with too little room on both sides does she stand away from both."""
+    left, top, right, bottom = rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]
+    low, first, high, last = work
+    wide, tall = min(need[0], high - low), min(need[1], last - first)
+    # across: as far as it sticks out of the screen on one side it reaches twice to the other: its middle moves back
+    to_left, to_right = max(rect[2], wide + 2 * max(0, right - high)), max(rect[2], wide + 2 * max(0, low - left))
+    edge = min(max(right - wide, low), high - wide)
+    for x, end in ((left, right), (right - to_left, right), (left, left + to_right), (edge, edge + wide)):
+        if end - x >= wide and x + end - wide >= 2 * low and x + end + wide <= 2 * high:
+            break
+    shown = max(top, first)
+    for y, foot in ((shown, bottom), (min(bottom, last) - tall, bottom), (shown, shown + tall),
+                    (last - tall, max(bottom, last))):
+        if y >= first and y + tall <= min(foot, last):
+            break
+    place = {'left': 0} if x == left and end != right else {'right': end - right}
+    place.update({'top': 0} if y == top and foot != bottom else {'bottom': foot - bottom})
+    return (x, y, end - x, foot - y), place
+
+
 class GeometrySaver:
     """Keeps the window's last position and size and writes them a moment after it stops moving (and when it closes)."""
 
@@ -223,6 +257,11 @@ class GeometrySaver:
         self.lock = threading.Lock()
         self.timer = None
         self.dirty = False
+        self.held = False                # the window has made room for the share picker: that size is not hers
+
+    def hold(self, on):
+        with self.lock:
+            self.held = bool(on)
 
     def moved(self, x, y):
         self._update(x=x, y=y)
@@ -232,6 +271,8 @@ class GeometrySaver:
 
     def _update(self, **values):
         with self.lock:
+            if self.held:
+                return
             self.geo.update({key: int(value) for key, value in values.items()})
             self.dirty = True
             if self.timer:
@@ -772,13 +813,19 @@ class PetTransparency:
 
 
 class PetApi:
-    """What her page may ask of its window (window.pywebview.api in ui/use.js): zoom, full_page, close, handover.
-    pywebview exposes the public methods only; the window and its handle are filled in when it exists."""
+    """What her page may ask of its window (window.pywebview.api in ui/use.js): zoom, room, make_room, end_room,
+    full_page, close, handover. pywebview exposes the public methods only; the window and its handle are filled in when
+    it exists."""
 
-    def __init__(self, base: str, power: bool = False, mic: bool = False, on_ready=None, audio=None, voice_output=None):
+    _ROOM_SETTLES_S = 1.0                     # after end_room(): how long its late size events are not taken for hers
+
+    def __init__(self, base: str, power: bool = False, mic: bool = False, on_ready=None, audio=None, voice_output=None,
+                 camera=None):
         self._base = base
         self._window = None
         self._hwnd = None
+        self._saver = None                   # GeometrySaver: not told of the window's size while it makes room
+        self._before_room = None             # the window's own rectangle while it has made room (make_room)
         self._zoom_qt = None
         self._zoomer = None
         self._open_page = False
@@ -787,6 +834,8 @@ class PetApi:
             self._handover['voice_output'] = voice_output
         if audio is not None:
             self._handover['audio'] = audio
+        if camera is not None:
+            self._handover['camera'] = camera    # the camera picked on the page that sent her here, by its name
         self._needs_audio = audio is not None
         self._audio_permission = None
         self._audio_error = None
@@ -841,8 +890,14 @@ class PetApi:
         if self._zoom_qt is not None:
             self._zoom_qt(factor)
             return
-        if not self._hwnd:
+        if not self._hwnd or self._before_room is not None:
             return
+        rect, work, scale = self._placed()
+        self._place(zoomed(rect, factor, (round(MIN_SIZE[0] * scale), round(MIN_SIZE[1] * scale)), work[3] - work[1]))
+
+    def _placed(self):
+        """Windows, physical pixels: the window's (left, top, width, height), its screen's work area (left, top, right,
+        bottom; the window itself when Windows does not say), and the screen's scale."""
         from ctypes import wintypes
         user32 = _user32()
         hwnd = wintypes.HWND(self._hwnd)
@@ -854,13 +909,64 @@ class PetApi:
                         ('dwFlags', wintypes.DWORD)]
         info = MonitorInfo()
         info.cbSize = ctypes.sizeof(info)
-        max_height = rect.bottom - rect.top
+        work = (rect.left, rect.top, rect.right, rect.bottom)
         if user32.GetMonitorInfoW(user32.MonitorFromWindow(hwnd, 2), ctypes.byref(info)):   # MONITOR_DEFAULTTONEAREST
-            max_height = info.rcWork.bottom - info.rcWork.top
-        scale = (user32.GetDpiForWindow(hwnd) or 96) / 96
-        left, top, width, height = zoomed((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), factor,
-                                          (round(MIN_SIZE[0] * scale), round(MIN_SIZE[1] * scale)), max_height)
-        user32.SetWindowPos(hwnd, None, left, top, width, height, SWP_NOZORDER | SWP_NOACTIVATE)
+            work = (info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom)
+        return ((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), work,
+                (user32.GetDpiForWindow(hwnd) or 96) / 96)
+
+    def _place(self, rect):
+        from ctypes import wintypes
+        _user32().SetWindowPos(wintypes.HWND(self._hwnd), None, *rect, SWP_NOZORDER | SWP_NOACTIVATE)
+
+    # WebView2 draws "Choose what to share" inside the window, and hers is small: at 320 px the picker is cut off. So
+    # her page asks for room before it asks for a screen, and gives it back when the person has chosen. The window is
+    # see-through, so only the picker shows; her page keeps her at her size where she stands (room says where).
+    def room(self, width, height):
+        """Where she is in the window once it has made room for a picker of width x height logical px (roomy()):
+        {'right' or 'left': px, 'bottom' or 'top': px}. None when it needs none (or is not Windows')."""
+        planned = self._roomy(width, height)
+        return None if planned is None else planned[1]
+
+    def make_room(self, width, height):
+        """Room in the window, on the screen, for a picker of width x height logical px, until end_room(). True when
+        the window changed for it."""
+        planned = self._roomy(width, height)
+        if planned is None:
+            return False
+        if self._saver is not None:
+            self._saver.hold(True)
+        self._before_room = planned[2]
+        self._place(planned[0])
+        return True
+
+    def end_room(self):
+        """The window's own size and place again."""
+        rect, self._before_room = self._before_room, None
+        if rect is None:
+            return False
+        self._place(rect)
+        if self._saver is not None:                    # pywebview reports a size change from a thread of its own
+            timer = threading.Timer(self._ROOM_SETTLES_S, self._room_settled)
+            timer.daemon = True
+            timer.start()
+        return True
+
+    def _room_settled(self):
+        if self._before_room is None:                  # not when it has made room again meanwhile
+            self._saver.hold(False)
+
+    def _roomy(self, width, height):
+        """(the rectangle with room, her place in it in logical px, the window's own rectangle); None: it needs none."""
+        try:
+            width, height = float(width), float(height)
+        except (TypeError, ValueError):
+            return None
+        if not self._hwnd or self._before_room is not None or not (0 < width <= 4096 and 0 < height <= 4096):
+            return None
+        rect, work, scale = self._placed()
+        larger, place = roomy(rect, (round(width * scale), round(height * scale)), work)
+        return None if larger == rect else (larger, {side: px / scale for side, px in place.items()}, rect)
 
     def full_page(self):
         """Back to the normal page: close this window (that frees the dialog socket); main() opens the page in the
@@ -899,8 +1005,8 @@ class PetApiLinux(PetApi):
 
 def prepare(window, api: PetApi, base: str, size: tuple) -> None:
     """pywebview's before_show (on the window's thread): the window's real size, the see-through window, and the
-    microphone for her own page (granted when the page asks, which it does when you click the microphone; any other
-    permission is WebView2's usual prompt)."""
+    microphone and the camera for her own page (granted when the page asks, which it does when you click their buttons;
+    any other permission is WebView2's usual prompt, and a screen is chosen in WebView2's own picker)."""
     from ctypes import wintypes
     from System.Drawing import Size
     form = window.native
@@ -923,8 +1029,10 @@ def prepare(window, api: PetApi, base: str, size: tuple) -> None:
             print(f'pet: the window could not be made see-through ({type(again).__name__}: {again})', file=sys.stderr)
     from Microsoft.Web.WebView2.Core import CoreWebView2PermissionKind, CoreWebView2PermissionState
 
+    hers = (CoreWebView2PermissionKind.Microphone, CoreWebView2PermissionKind.Camera)
+
     def on_permission(_sender, args):
-        if args.PermissionKind == CoreWebView2PermissionKind.Microphone and same_origin(str(args.Uri), base):
+        if args.PermissionKind in hers and same_origin(str(args.Uri), base):
             args.State = CoreWebView2PermissionState.Allow
 
     def on_ready(sender, args):
@@ -1485,7 +1593,7 @@ def ask_every_time(profile) -> bool:
 
 def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver: GeometrySaver) -> None:
     """pywebview's before_show on Linux (Qt6 WebEngine, UI thread): true transparency, frameless + always-on-top,
-    logical placement, strict same-origin microphone permission, and thread-safe main-thread zoom."""
+    logical placement, strict same-origin microphone and camera permission, and thread-safe main-thread zoom."""
     from qtpy import QtCore
     from qtpy.QtGui import QColor
     from qtpy.QtWebEngineWidgets import QWebEnginePage
@@ -1529,12 +1637,13 @@ def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver:
     with saver.lock:
         saver.geo.update(geo)
 
-    # pywebview's default WebPage handler grants mic/camera to every origin; replace with strict same-origin mic only.
+    # pywebview's default WebPage handler grants mic/camera to every origin; replace with a strict same-origin rule for
+    # the two, and nothing else.
     # Chromium asks this handler only without FAKE_MEDIA_UI (keep_media_requests_asked); the variable was read when the
     # profile started Chromium, so what it says now is what this window runs with.
     if FAKE_MEDIA_UI in os.environ.get('QTWEBENGINE_CHROMIUM_FLAGS', '').split():
         print(f'pet: QTWEBENGINE_CHROMIUM_FLAGS has {FAKE_MEDIA_UI}: in this window Chromium gives the microphone and '
-              'camera to any page without asking, so the rule "her own page, the microphone only" does not hold',
+              'camera to any page without asking, so the rule "her own page only" does not hold',
               file=sys.stderr, flush=True)
     for signal in ('featurePermissionRequested', 'permissionRequested'):
         try:
@@ -1552,11 +1661,12 @@ def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver:
         # Qt 6.8 and later (brain/requirements-pet.txt): one QWebEnginePermission per request; the older
         # featurePermissionRequested is deprecated there, and nothing answers it now
         from qtpy.QtWebEngineCore import QWebEnginePermission
-        microphone = QWebEnginePermission.PermissionType.MediaAudioCapture
+        hers = (QWebEnginePermission.PermissionType.MediaAudioCapture,
+                QWebEnginePermission.PermissionType.MediaVideoCapture)
 
         def on_permission(permission):
             kind, origin = permission.permissionType(), permission.origin().toString()
-            granted = kind == microphone and same_origin(origin, base)
+            granted = kind in hers and same_origin(origin, base)
             if granted:
                 permission.grant()
             else:
@@ -1566,8 +1676,10 @@ def prepare_linux(window, api: PetApi, base: str, saved_geo: dict | None, saver:
         form._pet_on_permission = on_permission
         requested.connect(on_permission)
     else:
+        hers = (QWebEnginePage.Feature.MediaAudioCapture, QWebEnginePage.Feature.MediaVideoCapture)
+
         def on_permission(origin, feature):
-            granted = feature == QWebEnginePage.Feature.MediaAudioCapture and same_origin(origin.toString(), base)
+            granted = feature in hers and same_origin(origin.toString(), base)
             policy = (QWebEnginePage.PermissionPolicy.PermissionGrantedByUser if granted
                       else QWebEnginePage.PermissionPolicy.PermissionDeniedByUser)
             page.setFeaturePermission(origin, feature, policy)
@@ -1721,8 +1833,9 @@ def main(argv=None) -> int:
         saved_geo or {'x': None, 'y': None, 'width': DEFAULT_SIZE[0], 'height': DEFAULT_SIZE[1]})
     try:
         audio = json.loads(os.environ.get('AMIKA_PET_AUDIO', 'null'))
+        camera = json.loads(os.environ.get('AMIKA_PET_CAMERA', 'null'))
     except ValueError:
-        print('Invalid desktop audio selections.', file=sys.stderr)
+        print('Invalid desktop audio or camera selections.', file=sys.stderr)
         release(handles)
         return 2
 
@@ -1732,13 +1845,14 @@ def main(argv=None) -> int:
             threading.Thread(target=say_sandbox, name='pet-sandbox', daemon=True).start()
 
     api = (PetApiLinux if is_linux else PetApi)(base, power=args.power, mic=args.mic, audio=audio,
-                                                voice_output=args.voice_output, on_ready=page_ready)
+                                                voice_output=args.voice_output, on_ready=page_ready,
+                                                camera=camera if isinstance(camera, str) else None)
     window = webview.create_window(TITLE, pet_url(base), js_api=api, x=geo['x'], y=geo['y'], width=geo['width'],
                                    height=geo['height'], frameless=True, transparent=True, on_top=True, easy_drag=False,
                                    shadow=False, min_size=MIN_SIZE, background_color='#000000', text_select=False,
                                    zoomable=False)
     api._window = window
-    saver = GeometrySaver(GEOMETRY, geo)
+    saver = api._saver = GeometrySaver(GEOMETRY, geo)
     if os.name == 'nt':
         window.events.before_show += lambda window: prepare(window, api, base, (geo['width'], geo['height']))
     else:

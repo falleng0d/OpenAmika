@@ -625,6 +625,142 @@ def test_a_change_in_many_places_of_a_screen_is_a_new_picture_at_once(loop):
     assert made.preprocess_once() is True and [a[0] for a in model.asked] == ["screen", "screen"]
 
 
+def moving(feed, places, count, rest=(), start=0, by=12):
+    """`count` pictures of a screen on which the tiles at `places` change every time by `by` (a figure that breathes, a
+    film) and those at `rest` stay darker (a message that has arrived)."""
+    np = pytest.importorskip("numpy")
+    width, height = vlm.GATES["screen"]["size"]
+    for i in range(start, start + count):
+        picture = np.full((height, width), 200, dtype="uint8")
+        for x, y in places:
+            picture[y * 10:y * 10 + 10, x * 10:x * 10 + 10] = 150 + by * (i % 4)
+        for x, y in rest:
+            picture[y * 10:y * 10 + 10, x * 10:x * 10 + 10] = 90
+        decode, feed.decode = feed.decode, lambda raw, source, picture=picture: picture
+        try:
+            feed.on_text('{"type": "frame", "source": "screen"}')
+            feed.on_frame(b"x")
+        finally:
+            feed.decode = decode
+        yield i
+
+
+HER = [(x, y) for x in (13, 14) for y in range(3, 8)]                 # she stands at the right edge: ten tiles that move
+
+
+@pytest.fixture()
+def with_her(loop):
+    """The same loop while she stands on the shared desktop: the gateway says so with her prompts."""
+    loop[1].on_text('{"type": "prompt_update", "with_her": ["screen"]}')
+    return loop
+
+
+def looks(made, model, pictures):
+    """How many of these pictures went to the model (each is offered several times, as the loop does)."""
+    before = len(model.asked)
+    for _ in pictures:
+        for _ in range(3):
+            made.preprocess_once()
+    return len(model.asked) - before
+
+
+def test_a_small_part_of_a_screen_that_never_rests_is_no_news(with_her):
+    """She stands on the shared desktop herself and breathes, blinks and gestures. Every second was a new picture of a
+    desktop on which nothing happened, and the GPU was busy for as long as the screen was shared."""
+    made, feed, state, model = with_her
+    rule = vlm.GATES["screen"]
+    settle = looks(made, model, moving(feed, HER, rule["restless"]["known"] + 1))
+    assert settle >= 2, "at first she is news"
+    assert looks(made, model, moving(feed, HER, 40)) == 0, "and then no longer, whatever she does there"
+    made._looked["screen"] -= rule["small_s"] + 0.1
+    assert looks(made, model, moving(feed, HER, 5)) == 0, "she is no small change either"
+    made._looked["screen"] -= rule["again_s"]
+    assert looks(made, model, moving(feed, HER, 5)) == 1, "the slow second look goes on"
+
+
+def test_where_she_cannot_be_in_the_picture_all_that_moves_is_news(loop):
+    """A small film, a chat, a game in a shared window: without her desktop window nothing is treated apart."""
+    made, feed, state, model = loop
+    assert looks(made, model, moving(feed, HER, 12)) == 12
+    feed.on_text('{"type": "prompt_update", "with_her": ["screen"]}')     # she steps out onto the desktop
+    assert looks(made, model, moving(feed, HER, 6)) == 0
+    for message in ('{"type": "prompt_update", "with_her": []}', '{"type": "prompt_update", "prompt": "an older gateway"}',
+                    '{"type": "prompt_update", "with_her": "screen"}', '{"type": "prompt_update", "with_her": [{}, "tv"]}'):
+        state.with_her = frozenset({"screen"})
+        feed.on_text(message)
+        assert state.with_her == frozenset() and looks(made, model, moving(feed, HER, 4)) == 4, message
+
+
+def test_she_barely_moves_and_counts_as_moving_and_a_picture_that_drifts_does_not(with_her):
+    """Her breath moves a tile by 1.5 to 3 from one second to the next; the light of a video call drifts by less."""
+    made, feed, state, model = with_her
+    looks(made, model, moving(feed, HER, 12, by=1))
+    assert made._restless("screen") is None
+    state.restart("screen")
+    looks(made, model, moving(feed, HER, 12, by=2))
+    assert made._restless("screen") is not None and int(made._restless("screen")[0].sum()) == len(HER)
+
+
+def test_beside_her_everything_else_on_the_screen_counts_as_before(with_her):
+    made, feed, state, model = with_her
+    rule = vlm.GATES["screen"]
+    looks(made, model, moving(feed, HER, 12))
+    message = [(x, 1) for x in range(rule["many"])]                   # a new chat message
+    assert looks(made, model, moving(feed, HER, 1, rest=message)) == 1, "at once"
+    line = message + [(2, 5)]                                         # a typed line, right after a look
+    assert looks(made, model, moving(feed, HER, 3, rest=line)) == 0
+    made._looked["screen"] -= rule["small_s"] + 0.1
+    assert looks(made, model, moving(feed, HER, 1, rest=line)) == 1, "a little later, as ever"
+    window = [(x, y) for x in range(12) for y in range(9)]
+    assert looks(made, model, moving(feed, HER, 1, rest=window)) == 1, "another window: at once"
+
+
+def test_what_moved_all_the_time_is_news_again_when_it_has_come_to_rest(with_her):
+    made, feed, state, model = with_her
+    looks(made, model, moving(feed, HER, 12))
+    still = [(x, y) for x, y in HER]                                  # she is gone, a dialog stands in her place
+    pictures = list(range(8))
+    assert looks(made, model, (p for _ in pictures for p in moving(feed, [], 1, rest=still))) == 1
+
+
+@pytest.mark.parametrize("tiles, expected", [(4, "small"), (5, "none"), (24, "none"), (25, "small"), (57, "small"), (58, "at once")])
+def test_what_a_part_that_never_rests_counts_as_depends_on_its_size(with_her, tiles, expected):
+    """A line being typed, a caret, the pointer: small changes, as before. A figure like her: nothing. A player in a
+    page: small changes. A film, a game, a page being scrolled: the picture itself, at once."""
+    made, feed, state, model = with_her
+    rule = vlm.GATES["screen"]
+    places = [(i % 16, i // 16) for i in range(tiles)]
+    looks(made, model, moving(feed, places, 12))
+    assert looks(made, model, moving(feed, places, 6)) == (6 if expected == "at once" else 0)
+    made._looked["screen"] -= rule["small_s"] + 0.1
+    assert looks(made, model, moving(feed, places, 3, start=2)) == {"none": 0, "small": 1, "at once": 3}[expected]
+
+
+def test_another_screen_knows_nothing_of_what_moved_on_the_last_one(with_her):
+    made, feed, state, model = with_her
+    looks(made, model, moving(feed, HER, 12))
+    assert made._restless("screen") is not None
+    state.restart("screen")                                           # a new share (the gateway's "first")
+    assert looks(made, model, moving(feed, HER, 1)) == 1
+    assert made._restless("screen") is None
+    assert looks(made, model, moving(feed, HER, 1, start=1)) == 1, "what moves there is news again at first"
+
+
+def test_time_alone_is_no_step_and_the_camera_has_no_such_rule(loop):
+    """The loop looks at the newest frame many times a second; only another frame says what moved."""
+    made, feed, state, model = loop
+    for _ in moving(feed, HER, 1):
+        for _ in range(50):
+            made.preprocess_once()
+    assert not made._steps.get("screen")
+    looks(made, model, moving(feed, HER, 3))
+    assert len(made._steps["screen"]) == 3
+    for value in (10, 200) * 6:
+        feed.on_frame(bytes([value]))
+        assert made.preprocess_once() is True
+    assert "camera" not in made._steps
+
+
 def test_a_still_picture_whose_description_failed_is_looked_at_again(loop, capsys):
     """Its signature was already recorded when the GPU failed: a still camera or screen stayed without a description
     for as long as nothing moved."""

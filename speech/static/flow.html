@@ -220,7 +220,8 @@
         "One getUserMedia stream feeds both the capture canvas and the picture-in-picture preview.",
         "Frames are dropped when the socket is behind (1 MB buffered) rather than queued.",
         "Hovering the camera button shows the latest description the vision service produced (GET /api/vision).",
-        "The Share screen button beside it sends a shared screen, window or tab the same way, one JPEG a second with the longer side at most 1280, to /ws/camera?source=screen. She sees it apart from the camera, and together with it." ] }] },
+        "The Share screen button beside it sends a shared screen, window or tab the same way, one JPEG a second with the longer side at most 1280, to /ws/camera?source=screen. She sees it apart from the camera, and together with it.",
+        "Both go on while she is out in her desktop window, which has the two buttons as well: each window shows what the other one has on and can switch it off." ] }] },
     { id: "pages", title: "Web UI", sub: "Setup · Tools · Use · this map", icon: "⌂", layer: "browser", group: "ui/ served by the gateway",
       source: "ui/*.html · ui/common.js (nav, Simple/Professional mode, el(), fetch helpers) · speech/static/flow.html",
       summary: "All pages are static files served by the speech gateway: /setup, /tools, /use and /flow. Simple mode hides the expert controls with a class on <html>; Professional shows everything.",
@@ -283,6 +284,7 @@
         "The suffix is one bracketed sentence, e.g. （你在视频中看到：…）, chosen to match the turn's language.",
         "GET /api/vision tells the pages whether vision is enabled, how many camera clients stream and what she sees.",
         "A shared screen has an eye of its own: its frames are named on the feed, the vision service describes them apart from the camera's, and its suffix says so, e.g. （你在对方共享的屏幕上看到：…）. She sees through a source only while its frames arrive.",
+        "One window shows her the camera and one a screen at a time: a newer one takes over. When a whole screen of this PC is shared while she stands on the desktop herself, the turn says that the figure at its edge is she.",
         "Vision is optional: no `vision` block in settings.json means no relay and no suffix." ] }] },
 
     // ── brain: brain/webui.py, Flask-SocketIO, port 5202 ──
@@ -376,7 +378,7 @@
         "No tokens leave the machine for embeddings." ] }] },
     { id: "vision", title: "Vision service", sub: "vision/vlm_service.py · Qwen3-VL-2B", icon: "◈", layer: "model", group: "core component", port: 8014,
       source: "vision/vlm_service.py · settings.json vision (qwen3-vl-2b, max_tokens 60, max_dps 1.0, cuda) · GET /api/latest, /api/health",
-      summary: "A small local vision-language model that subscribes to the gateway's /ws/vlm_feed, describes what the camera shows (and, apart from it, a shared screen) and serves its latest description. A grayscale frame diff gates inference, so a still scene costs nothing.",
+      summary: "A small local vision-language model that subscribes to the gateway's /ws/vlm_feed, describes what the camera shows (and, apart from it, a shared screen) and serves its latest description. A grayscale frame diff gates inference, so a still scene costs nothing, and a small part of a shared screen that never rests (she herself on the desktop, a spinner) costs little.",
       sections: [{ title: "Details", items: [
         "At most one description per second (max_dps), about 60 tokens each; her own latest line is fed back as context, language-matched.",
         "Other models are selectable in settings.json (qwen3-vl-4b, qwen2.5-vl-3b, smolvlm2); changes apply on relaunch.",

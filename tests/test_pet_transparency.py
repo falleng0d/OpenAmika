@@ -217,7 +217,7 @@ class SetupGoesOnTests(unittest.TestCase):
             'System': SimpleNamespace(Action=lambda fn: fn, InvalidOperationException=RuntimeError),
             'System.Drawing': SimpleNamespace(Size=lambda w, h: (w, h)),
             'Microsoft.Web.WebView2.Core': SimpleNamespace(
-                CoreWebView2PermissionKind=SimpleNamespace(Microphone=1),
+                CoreWebView2PermissionKind=SimpleNamespace(Microphone=1, Camera=2),
                 CoreWebView2PermissionState=SimpleNamespace(Allow=1)),
         }
         patch = mock.patch.dict('sys.modules', modules)

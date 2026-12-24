@@ -575,7 +575,7 @@ spec.loader.exec_module(pet)
 mode, name = os.environ["PET_STUB_MODE"], os.environ["PET_STUB_EVENT"]
 unsandboxed = os.environ.get("QTWEBENGINE_DISABLE_SANDBOX")
 record = {"argv": sys.argv[1:], "pid": os.getpid(), "audio": os.environ.get("AMIKA_PET_AUDIO"),
-          "no_sandbox": unsandboxed}
+          "camera": os.environ.get("AMIKA_PET_CAMERA"), "no_sandbox": unsandboxed}
 # what Chromium prints when it stops at its start for want of a sandbox it can use (Qt WebEngine's build of it)
 FATAL = ("[7:7:1213/083720.818519:FATAL:../../../qtwebengine/src/3rdparty/chromium/content/browser/zygote_host/"
          "zygote_host_impl_linux.cc:128] No usable sandbox! If you are running on Ubuntu 23.10+ or another Linux "
@@ -711,6 +711,15 @@ class StartTests(unittest.TestCase):
             self.assertEqual(self.start("opens", voice_output=voice_output), {"ok": True})
             self.assertIn(flag, self.seen()["argv"])
             self.assertTrue(pw.close(self.name, wait=20)["ok"])
+
+    def test_the_picked_cameras_name_crosses_to_the_child_and_only_there(self):
+        with mock.patch.dict(os.environ, {"AMIKA_PET_CAMERA": '"of an earlier start"'}):
+            for camera, crossed in (("USB カメラ (1bcf:2c99)", "USB カメラ (1bcf:2c99)"), ("", ""), (None, None)):
+                self.assertEqual(self.start("opens", camera=camera), {"ok": True})
+                seen = self.seen()
+                self.assertEqual(seen["camera"] and json.loads(seen["camera"]), crossed)
+                self.assertNotIn("USB", " ".join(seen["argv"]))
+                self.assertEqual(pw.close(self.name, wait=10)["ok"], True)
 
     def test_audio_labels_cross_to_the_child_without_entering_its_address_or_log(self):
         audio = {"mic": "マイク USB", "speaker": "Headphones"}
@@ -1144,8 +1153,9 @@ class Window:
     def running(self):
         return self.open
 
-    def start(self, base, power=False, mic=False, audio=None, voice_output=None):
+    def start(self, base, power=False, mic=False, audio=None, voice_output=None, camera=None):
         self.audio = audio
+        self.camera = camera
         self.voice_output = voice_output
         self.calls.append(("start", base, power, mic, self.ns["_dialog_active"]))
         self.open = bool(self.start_answer.get("ok"))
@@ -1209,7 +1219,9 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
                    "os": SimpleNamespace(name="nt", getenv=lambda key, default=None: self.env.get(key, default)),
                    "_wipe_in_progress": False, "_dialog_active": False, "_dialog_owner": None,
                    "WebSocketDisconnect": type("WebSocketDisconnect", (Exception,), {}),
-                   "logger": SimpleNamespace(exception=lambda *a: None)}
+                   "logger": SimpleNamespace(exception=lambda *a: None),
+                   "_vision_desktop_changed": lambda: self.told.append(self.window.open)}
+        self.told = []                       # her eyes, each time her window opened or closed: was it open then?
         self.window = self.ns["pet_window"] = Window(self.ns)
         nodes = [copy.deepcopy(n) for n in TREE.body
                  if (isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ROUTES)
@@ -1287,6 +1299,28 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for audio in ([], "speaker", {}, {"mic": 1, "speaker": ""}, {"mic": "", "speaker": "x" * 257},
                       {"mic": "", "speaker": "", "camera": "camera"}):
             await self.refused("pet_open", Ask("open-pet", {"audio": audio}), 400, "Audio selections")
+
+    async def test_the_picked_camera_goes_with_her_by_name(self):
+        for camera in ("USB Camera (1bcf:2c99)", ""):            # "": the system's default, which says something too
+            self.window.open = False
+            self.assertEqual(await self.ns["pet_open"](Ask("open-pet", {"camera": camera})), {"ok": True})
+            self.assertEqual(self.window.camera, camera)
+        self.window.open = False
+        await self.ns["pet_open"](Ask("open-pet", {}))
+        self.assertIsNone(self.window.camera)
+        self.window.calls.clear()
+        for camera in (7, ["USB Camera"], {"name": "x"}, "x" * 257, True):
+            await self.refused("pet_open", Ask("open-pet", {"camera": camera}), 400, "camera must be a name")
+
+    async def test_her_eyes_hear_when_she_moves_to_the_desktop_and_back(self):
+        """A shared screen can show her once she stands on it (speech/api.py _vision_on_desktop)."""
+        await self.ns["pet_open"](Ask("open-pet", {"power": True}))
+        self.assertEqual(self.told, [True])
+        await self.ns["pet_close"](Ask("close-pet"))
+        self.assertEqual(self.told, [True, False])
+        self.window.start_answer = {"ok": False, "code": "failed", "reason": "no window today"}
+        await self.ns["pet_open"](Ask("open-pet", {"power": True}))
+        self.assertEqual(self.told, [True, False, False])
 
     async def test_voice_output_transfers_even_when_power_is_off(self):
         for voice_output in (False, True):
@@ -1451,6 +1485,26 @@ class ShippedTests(unittest.TestCase):
             self.assertIn(f'_pet_guard(request, "{action}")', server)
         self.assertIn('getJSON("/api/pet")', script)
         self.assertIn('@app.get("/api/pet")', server)
+
+    def test_her_two_windows_and_the_server_agree_on_the_camera_and_the_shared_screen(self):
+        """What one window shows her the other one shows too, and can switch off (ui/use.js, speech/api.py)."""
+        script, server, window = self.text("ui", "use.js"), self.text("speech", "api.py"), self.text("pet.py")
+        self.assertIn('postAction("/api/vision/stop", "stop-sharing", { source })', script)
+        self.assertIn('@app.post("/api/vision/stop")', server)
+        self.assertIn('request.headers.get("x-build-f-action") != "stop-sharing"', server)
+        self.assertIn("const REPLACED = 4001, STOPPED = 4002;", script)
+        self.assertRegex(server, r"(?m)^VISION_REPLACED = 4001\b")
+        self.assertRegex(server, r"(?m)^VISION_STOPPED = 4002\b")
+        for address in ("/ws/camera?by=${WINDOW}", "/ws/camera?source=screen&by=${WINDOW}", '"/api/vision?brief=1"'):
+            self.assertIn(address, script)
+        for field in ("camera_by", "screen_by"):
+            self.assertIn(field, script)
+            self.assertIn(f'"{field}":', server)
+        for call in ("room", "make_room", "end_room"):           # the room for WebView2's share picker
+            self.assertIn(f"api.{call}(", script)
+            self.assertIn(f"    def {call}(self", window)
+        self.assertIn("state.camera", script)                    # the picked camera's name, on her way out
+        self.assertIn("self._handover['camera']", window)
 
     def test_the_session_goes_with_her_and_not_in_the_address(self):
         script, server, window = self.text("ui", "use.js"), self.text("speech", "api.py"), self.text("pet.py")

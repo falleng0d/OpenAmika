@@ -24,8 +24,9 @@ name: linux-check
 # (.github/linux-check/pet.sh and pet_check.py; her Python as the README names it for that system: the system's 3.12
 # on 24.04, uv's 3.11 on 26.04): the Use page's install for real, her window under Xvfb with openbox and picom, its sockets (a 0700
 # folder; another user and root's "close" refused), Chromium's sandbox, always on top, no decorations, see-through
-# (screenshots), a drag, her microphone for her own page only (Chromium's fake devices), what her window sent replayed
-# through the gateway's guard (speech/local_guard.py), --close-with, a crashed window's leftovers, launch.py --pet's
+# (screenshots), a drag, her microphone and the camera for her own page only (Chromium's fake devices), what her
+# window sent replayed through the gateway's guard (speech/local_guard.py), --close-with, a crashed window's
+# leftovers, launch.py --pet's
 # row, Chromium stopping her window at its start (a stand-in) and the one start again without its sandbox, Ubuntu's
 # default restriction on unprivileged user namespaces without and with the AppArmor profiles README "On Linux" gives
 # her, also with Ubuntu's stricter setting for unconfined programs at 1 (a probe of a script under a profile of its

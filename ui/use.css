@@ -77,7 +77,16 @@ html:has(body.use-page) { background: #0e0a12; }
               linear-gradient(to bottom, rgba(14, 10, 18, .5), transparent 20%);
 }
 .u-stage .stage-empty { z-index: 2; }
-.u-stage.pet-away > :not(#petAway) { visibility: hidden; }
+/* she is out on the desktop: the stage rests, but the camera and a shared screen go on from here, so their buttons, your
+   preview and the badges stay, above the note */
+.u-stage.pet-away > :not(#petAway, .u-dock, .u-pip, .u-cam-badge, .u-screen-badge) { visibility: hidden; }
+.u-stage.pet-away > :is(.u-pip, .u-cam-badge, .u-screen-badge) { z-index: 6; }
+.u-stage.pet-away > .u-dock { width: auto; }
+.u-stage.pet-away > .u-dock > :not(.u-cam, .u-flip, .u-screen) { display: none !important; }
+.u-stage .pet-away-note { padding-bottom: 96px; }
+@media (max-width: 699px) and (min-height: 740px) {      /* a narrow window: the note starts below your preview */
+  .u-stage.pet-away.cam-live .pet-away-note { padding-top: 236px; }
+}
 .u-stage .pet-away-note { border-radius: inherit; }
 /* focus rests on this title while she is out (not on the button below it); a title is no control, so no ring */
 .u-stage .pet-away-note .big:focus-visible { outline: none; }
@@ -306,8 +315,9 @@ html:has(body.use-page) { background: #0e0a12; }
   .u-dbtn.u-mic[aria-pressed="true"]::after { display: none; }
 }
 
-/* Upstream's desktop pet uses this stage too. Hide the page controls, leaving the moved power/mic buttons and
-   native window controls available; neither the page background nor its vignette may tint the desktop. */
+/* Upstream's desktop pet uses this stage too. Hide the page controls, leaving the buttons of her own bar (power, mic,
+   camera, share screen) and the native window controls available; neither the page background nor its vignette may
+   tint the desktop. */
 html.pet:has(body.use-page), html.pet .use-page { background: transparent; }
 html.pet .u-main { display: none; }
 html.pet .u-stage {
@@ -326,7 +336,8 @@ html.pet .u-stage:hover .pet-bar {
   background: rgba(20, 9, 26, .62); border-color: rgba(216, 180, 226, .22);
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
 }
-html.pet .u-stage:hover .pet-bar > *, html.pet .pet-bar > .u-mic[aria-pressed="true"] { opacity: 1; }
+html.pet .u-stage:hover .pet-bar > *,
+html.pet .pet-bar > :is(.u-mic, .u-cam, .u-screen)[aria-pressed="true"] { opacity: 1; }   /* what is on always shows */
 html.pet .pet-bar .u-dbtn { width: 40px; height: 40px; }
 /* Keep the original pet's softer controls; the full web page keeps its stronger active colours. */
 html.pet .pet-bar .u-dbtn {
@@ -341,9 +352,17 @@ html.pet .pet-bar .u-mic[aria-pressed="true"] {
   background: rgba(224, 86, 86, .2); color: #fff; border-color: rgba(224, 86, 86, .8);
   animation: mic-pulse 1.6s ease-in-out infinite;
 }
+html.pet .pet-bar :is(.u-cam, .u-screen)[aria-pressed="true"] {
+  background: rgba(224, 86, 86, .2); color: #fff; border-color: rgba(224, 86, 86, .8);
+}
 html.pet .pet-bar .u-mic::after { display: none; }
 html.pet .pet-bar .u-dbtn .u-i { width: 18px; height: 18px; }
-@media (max-width: 220px) {
+@media (max-width: 300px) {
   html.pet .pet-bar { gap: 4px; padding: 6px; }
   html.pet .pet-bar .u-dbtn { width: 32px; height: 32px; }
 }
+@media (max-width: 228px) {      /* two rows of three */
+  html.pet .pet-bar { flex-wrap: wrap; justify-content: center; width: 144px; border-radius: 22px; }
+}
+/* while her window makes room for the share picker, she stays at her size where she stands (use.js withRoom) */
+html.pet .u-stage.pet-room { inset: auto; }

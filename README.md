@@ -269,6 +269,10 @@ time is kept on disk as waiting memory jobs, and the update does not write it by
 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md) ("An endpoint that left OpenRouter") has the request
 that sends them again. If you changed her models on Setup → Brain, the updater says that `config\llm_roles.json` had
 your own changes and keeps your version: that is fine, only a label differs.
+From v1.1.6 the camera and a shared screen stay on when she moves to your desktop; until then the move switched them
+off. The page and her desktop window both show what is on, and either one switches it off
+([Desktop pet mode](#desktop-pet-mode)). One window shows her the camera and one a screen at a time: when a second one
+starts, the first one stops.
 
 ## About her
 
@@ -343,8 +347,8 @@ supports Chinese, since her prompts are written in it (`llama3.3:70b`, for one, 
 | what | what she does with it | the switch |
 |---|---|---|
 | Your microphone | hears you while her power is on; speech recognition runs on your PC | power and mic buttons on the Use page |
-| Your webcam (her eyes) | sees you only while you turn the camera on; a small model on your PC describes the picture, and only that description reaches her language model | the camera button on the Use page; `"vision": {"enabled": false}` in `settings.json` removes her eyes |
-| A screen you share (her eyes) | sees a screen, a window or a browser tab only while you share it; the same small model describes the picture, and only that description reaches her language model. A description can name what is on the screen (a title, a chat, a document): share only what may go to her language model | the **Share screen** button on the Use page, next to the camera, in a browser that can share a screen (a computer's; most phones' browsers cannot, and her desktop window has no such button); your browser's own "Stop sharing" ends it too |
+| Your webcam (her eyes) | sees you only while you turn the camera on; a small model on your PC describes the picture, and only that description reaches her language model | the camera button on the Use page and in her desktop window; `"vision": {"enabled": false}` in `settings.json` removes her eyes |
+| A screen you share (her eyes) | sees a screen, a window or a browser tab only while you share it; the same small model describes the picture, and only that description reaches her language model. A description can name what is on the screen (a title, a chat, a document): share only what may go to her language model | the **Share screen** button on the Use page, next to the camera, in a browser that can share a screen (a computer's; most phones' browsers cannot), and in her desktop window (on Linux only to stop what the page shares); the "Stop sharing" of your browser, or of her window's own notice, ends it too |
 | Your screen and your PC (browser, files, email drafts) | only through a helper, Hermes Agent or nanoMuse, when you ask her for an errand; risky steps wait for your OK | Tools page: the helper's switch (off until you set one up) |
 | Your smart home (Zigbee plugs) | switches only plugs you paired, only after you accepted the IoT safety statement | Tools page: the IoT switch; `IoT\Setup_IoT_admin.bat` is optional, only for this |
 | Discord and Telegram | text only, through your own bot; only the user ids you allow reach her, unless you open a Discord channel to everyone in it (off until you do) | Setup → Text her |
@@ -354,9 +358,9 @@ screen you share show go to OpenRouter; your voice, the camera pictures and the 
 Local, without a helper and without a Discord or Telegram bot, nothing leaves your PC.
 A description of what she sees is added to what you said in that turn. So it stays in your conversation with her, and
 her memories can be written from it, like anything else you tell her. She sees through the camera or a shared
-screen only while its pictures reach her. Her page keeps sending them while its tab is in the background (checked
-in Chromium for a shared screen, with her tab hidden for seven minutes); should your browser put her tab to sleep,
-she stops seeing until you look at her page again.
+screen only while its pictures reach her. Her page keeps sending them while its tab is in the background, also while
+she stands on your desktop (checked in Chromium for the camera and a shared screen, with her tab hidden for more than
+six minutes); should your browser put her tab to sleep, she stops seeing until you look at her page again.
 Whether OpenRouter's providers may keep that text or train on it is set in your OpenRouter account's
 [privacy settings](https://openrouter.ai/settings/privacy). Each of her models uses one fixed provider: if your settings
 rule it out, that model's replies fail until you pick another model on Setup → Brain.
@@ -489,7 +493,7 @@ Linux (Qt6 WebEngine via `brain/requirements-pet.txt`, in a graphical X11 or Way
    several minutes (the button counts the megabytes, and reloading the page meanwhile does not stop it). Press
    **Install and open**.
 2. Her window opens on your desktop and the conversation goes with her: if she was on, she is on there; if your
-   microphone was on, it is on there.
+   microphone was on, it is on there. The camera and a shared screen stay on, and she goes on seeing them.
 3. The page now says *Amika is on your desktop*. Press **Bring her back here** and she is on the page again.
 
 The button shows only in a browser on the PC that runs her (her window opens on that PC's desktop), so not on your
@@ -503,8 +507,21 @@ The microphone and audio output selected in the web page carry over to her deskt
 for its input name, or power for the output name. A selected device that the page cannot find (unplugged, or the
 browser has not been allowed to read device names yet) moves as System default, and the page tells you; the
 selection itself stays saved. If her desktop window cannot find a named device, or finds it twice, the move fails
-and the browser session is restored. System default stays System default. The webcam and a shared screen switch off after a
-successful move; bring her back and enable it again when you want to use it. Pet controls keep their softer styling.
+and the browser session is restored. System default stays System default. Pet controls keep their softer styling.
+
+**The camera, a shared screen and her desktop window work together.** Whatever you switched on in the page stays on
+when she moves, for as long as that tab stays open; the page keeps its camera and **Share screen** buttons while she
+is out, and her window has both as well (hover her). Each of the two shows what the other one has on (its button is
+lit; in her window it stays in sight), and a click there switches it off.
+
+- **Share screen in her window** (Windows) opens *Choose what to share* above her: her window makes room for it and
+  goes back when you have chosen. While it shares, a notice at the bottom of your screen says so, with a **Stop
+  sharing** of its own.
+- **On Linux** share from the page: her window there can use the camera and stop a share, but cannot start one.
+- What her window itself shows her ends when you close it or bring her back; the page says so.
+- When you share the whole screen she stands on, she is in the picture; she is told that the figure there is she.
+- She uses the camera you picked on the page, found again by its name; without one of that name your system's default,
+  and her window says so.
 
 **Straight to the desktop:** double-click `Start_OpenAmika_Pet.bat` instead of `Start_OpenAmika.bat` on Windows, or run
 `./start_openamika_pet.sh` on Linux (both run `launch.py --pet`): when she is ready, her window opens instead of the
@@ -519,7 +536,8 @@ envs\brain\Scripts\python.exe -m pip install -r brain\requirements-pet.txt   # W
 envs/brain/bin/python -m pip install -r brain/requirements-pet.txt           # Linux
 ```
 
-Hover over her for a small bar: power, microphone, the full page, close. Click the microphone and talk as usual.
+Hover over her for a small bar: power, microphone, camera, **Share screen**, the full page, close. Click the microphone
+and talk as usual.
 Drag her to move the window; the mouse wheel over her makes her bigger or smaller; she comes back where you left
 her (on Sway or Hyprland, where the compositor places her: **On Linux** below). Closing her window does not stop her:
 the **Desktop pet** button (or
@@ -529,8 +547,7 @@ the **Desktop pet** button (or
 - One conversation at a time: while she is on your desktop, the page waits for her. **Bring her back here** on the
   page, or the full-page button on her window, moves her back.
 - Her desktop window has no text box: talk to her, or bring her back to the page to type.
-- Meet her on the full page first: the first-run wizard, the camera, the background photo and her helpers' paper
-  doll are there.
+- Meet her on the full page first: the first-run wizard, the background photo and her helpers' paper doll are there.
 - The see-through corners of her window still take your clicks: keep it snug around her.
 
 **On Linux:**

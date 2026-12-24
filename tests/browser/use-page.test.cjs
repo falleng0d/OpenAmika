@@ -13,13 +13,16 @@ after(async () => { await browser?.close(); });
 // Serve the real UI through routing: no server, models, account, or running stack.
 // Media uses Chromium's synthetic devices. API responses and dialog sockets are fixtures.
 async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFactor = 1, readyAvatar = false, options = {}) {
-  const context = await browser.newContext({ viewport, deviceScaleFactor, permissions: ['camera', 'microphone'] });
+  const context = await browser.newContext({ viewport, deviceScaleFactor, permissions: ['camera', 'microphone'],
+    userAgent: options.userAgent });
   t.after(() => context.close());
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', e => errors.push(e.message));
   t.after(() => assert.deepEqual(errors, [], 'no browser script errors'));
   const visionReplies = [...(options.visionReplies || [])];       // one for each request, then options.vision
+  // pet.py's make_room and end_room: the window really gets larger and goes back
+  if (options.room) await page.exposeBinding('resizeWindow', (_, size) => page.setViewportSize(size || viewport));
   await page.route('**/*', async route => {
     const url = new URL(route.request().url());
     const p = url.pathname;
@@ -60,9 +63,13 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
     return route.fulfill({ json: fixtures[p] || {} });
   });
   await page.addInitScript(({ host, handover, mediaDevices, savedDevices, outputFailure, inputFailure, platform,
-    startMove, noScreenShare }) => {
+    startMove, noScreenShare, room, fast }) => {
+    if (fast) {                                                     // what the page asks every few seconds: ten times as often
+      const every = window.setInterval;
+      window.setInterval = (run, ms, ...rest) => every(run, ms >= 2500 ? ms / 10 : ms, ...rest);
+    }
     window.fixture = { sockets: [], streams: [], requests: [], pending: [], holdMedia: false, denyMedia: false,
-      screens: [], screenRequests: [], pendingScreen: [], holdScreen: false, refuseScreen: '', screenSize: [1920, 1080] };
+      screens: [], screenRequests: [], pendingScreen: [], holdScreen: false, refuseScreen: '', screenSize: [1920, 1080], surface: '' };
     // A shared screen: a canvas of the screen's size stands in for it (no picker, no real screen). refuseScreen names
     // the error of a closed picker ('NotAllowedError') or of a browser that cannot share ('NotFoundError').
     if (noScreenShare) navigator.mediaDevices.getDisplayMedia = undefined;            // a phone's browser has none
@@ -75,7 +82,8 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
       const ink = canvas.getContext('2d');
       const paint = () => { ink.fillStyle = '#1d3557'; ink.fillRect(0, 0, canvas.width, canvas.height); };
       paint();
-      const stream = canvas.captureStream(10);
+      const stream = canvas.captureStream(10), track = stream.getVideoTracks()[0], settings = track.getSettings.bind(track);
+      if (fixture.surface) track.getSettings = () => ({ ...settings(), displaySurface: fixture.surface });
       const repaint = setInterval(() => stream.getTracks().some(t => t.readyState === 'live') ? paint() : clearInterval(repaint), 100);
       fixture.screens.push(stream);
       return stream;
@@ -100,6 +108,13 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
         fixture.startMove = startMove;
         window.pywebview.api.start_move = async () => { fixture.hostCalls.push(['start_move']); return fixture.startMove; };
       }
+      const change = async size => { room.late ? setTimeout(() => resizeWindow(size), room.late) : await resizeWindow(size); };
+      if (room) Object.assign(window.pywebview.api, {              // pet.py PetApi.room, make_room, end_room
+        room: async (...size) => { fixture.hostCalls.push(['room', ...size]); return room.place; },
+        // (late: the answer comes first and the new size after it, as with a window that takes its time)
+        make_room: async (...size) => { fixture.hostCalls.push(['make_room', ...size]); await change(room.size || { width: size[0], height: size[1] }); return true; },
+        end_room: async () => { fixture.hostCalls.push(['end_room']); await change(null); return true; },
+      });
       if (handover) window.pywebview.api.handover = async () => {
         fixture.hostCalls.push(['handover']);
         const state = handover; handover = null; return state;
@@ -134,7 +149,8 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
     };
   }, { host: !!options.host, handover: options.handover, mediaDevices: options.mediaDevices,
     savedDevices: options.savedDevices, outputFailure: options.outputFailure, inputFailure: options.inputFailure,
-    platform: options.platform, startMove: options.startMove, noScreenShare: !!options.noScreenShare });
+    platform: options.platform, startMove: options.startMove, noScreenShare: !!options.noScreenShare, room: options.room,
+    fast: !!options.fast });
   await page.goto('http://localhost:53999/use?' + (options.pet ? 'pet=1' : 'kiosk=1'));
   await page.waitForFunction(({ ready, pending }) => window.OA && window.OpenAmikaAvatar &&
     (pending ? !!fixture.avatarOptions : ready ? Array.isArray(fixture.busyHistory) && fixture.busyHistory.length
@@ -145,7 +161,25 @@ const pressed = (page, id, value) => page.waitForFunction(([id, value]) => docum
 const noTracks = page => page.waitForFunction(() => fixture.streams.every(s => s.getTracks().every(t => t.readyState === 'ended')));
 const noScreens = page => page.waitForFunction(() => fixture.screens.every(s => s.getTracks().every(t => t.readyState === 'ended')));
 const toastSays = (page, words) => page.waitForFunction(words => [...document.querySelectorAll('.oa-toast')].some(e => e.textContent.includes(words)), words);
-const screenSockets = page => page.evaluate(() => fixture.sockets.filter(s => s.url.endsWith('/ws/camera?source=screen')).length);
+const screenSockets = page => page.evaluate(() => fixture.sockets.filter(s => s.url.includes('/ws/camera?source=screen&')).length);
+// What her other window shows her, as the gateway tells it: whose camera and whose screen she sees (camera_by, screen_by;
+// null: nobody's) and what she sees there. stops: what was switched off from here (POST /api/vision/stop).
+async function otherWindow(page, shows) {
+  const other = { ...shows, stops: [], asked: 0 };
+  await page.route('**/api/vision*', route => {
+    if (route.request().url().includes('brief=1')) other.asked++;                      // not the camera's own question
+    return route.fulfill({ json: { enabled: true, camera_by: other.camera == null ? null : 'other1', description: other.camera || '',
+      screen_by: other.screen == null ? null : 'other1', screen_description: other.screen || '' } });
+  });
+  await page.route('**/api/vision/stop', route => {
+    const { source } = route.request().postDataJSON();
+    other.stops.push([source, route.request().headers()['x-build-f-action']]);
+    other[source] = null;
+    return route.fulfill({ json: { ok: true, source, stopped: true } });
+  });
+  return other;
+}
+const lit = (page, id) => page.evaluate(id => { const b = document.getElementById(id); return [b.getAttribute('aria-pressed'), b.querySelector('use').getAttribute('href')]; }, id);
 
 async function engineFunctions(names, bindings = {}) {
   const source = (await fs.readFile(path.join(root, 'ui/live2d-engine.js'), 'utf8')).replace(/\r\n/g, '\n');
@@ -426,13 +460,13 @@ test('idle native handoff retains voice-output choice until power is switched on
   }
 });
 
-test('desktop pet handoff releases media, retains draft, and returns to the browser', async t => {
+test('desktop pet handoff takes the microphone along, keeps the camera and the draft, and returns to the browser', async t => {
   const p = await open(t, undefined, 1, true, { petInfo: localPet });
   let out = false, closes = 0;
   // Her window stays open until the page closes it, so the 2.5 s status poll cannot end the away state early.
   await p.route('**/api/pet', route => route.fulfill({ json: { ...localPet, running: out } }));
   await p.route('**/api/pet/open', async route => {
-    assert.deepEqual(route.request().postDataJSON(), { power: true, mic: true, voice_output: true, audio: { mic: '', speaker: '' } });
+    assert.deepEqual(route.request().postDataJSON(), { power: true, mic: true, voice_output: true, audio: { mic: '', speaker: '' }, camera: '' });
     assert.equal(route.request().headers()['x-build-f-action'], 'open-pet');
     out = true;
     await route.fulfill({ json: { ok: true } });
@@ -444,12 +478,15 @@ test('desktop pet handoff releases media, retains draft, and returns to the brow
   await p.locator('#sayInput').fill('Keep my draft');
   await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
   await p.locator('#petAway').waitFor({ state: 'visible' });
-  await noTracks(p);
+  // her session and the microphone go with her; the camera goes on here, and she sees it out there
+  const live = () => p.evaluate(() => fixture.streams.map(s => s.getTracks()[0].kind + ' ' + s.getTracks()[0].readyState));
+  assert.deepEqual(await live(), ['audio ended', 'video live']);
+  await pressed(p, 'micBtn', false); await pressed(p, 'camBtn', true);
   assert.equal(await p.evaluate(() => fixture.paused), true);
   assert.equal(await p.locator('#petAwayTitle').evaluate(e => e === document.activeElement), true);
   const count = await p.evaluate(() => fixture.requests.length);
-  await p.keyboard.press('m'); await p.keyboard.press('c');
-  assert.equal(await p.evaluate(() => fixture.requests.length), count);
+  await p.keyboard.press('m');
+  assert.equal(await p.evaluate(() => fixture.requests.length), count, 'the microphone is hers out there');
   // Focus rests on the title, one Tab before the button: a stray Space or Enter does not call her back.
   await p.keyboard.press('Space'); await p.keyboard.press('Enter');
   await p.keyboard.press('Tab');
@@ -501,8 +538,8 @@ test('Desktop pet has its own button in the dock and makes the same move as the 
   await p.locator('#sayInput').fill('Keep my draft');
   await p.locator('#petDockBtn').click();
   await p.locator('#petAway').waitFor({ state: 'visible' });
-  assert.deepEqual(opens, [[{ power: true, mic: false, voice_output: true, audio: { mic: '', speaker: '' } }, 'open-pet']]);
-  await noTracks(p); await noScreens(p);
+  assert.deepEqual(opens, [[{ power: true, mic: false, voice_output: true, audio: { mic: '', speaker: '' }, camera: '' }, 'open-pet']]);
+  await pressed(p, 'camBtn', true); await pressed(p, 'screenBtn', true);      // both go on while she is out
   assert.equal(await p.locator('#petDockBtn').isVisible(), false, 'not offered while she is out');
   assert.equal(await p.locator('#petAwayTitle').evaluate(e => e === document.activeElement), true);
   await p.locator('#petBackBtn').click();
@@ -716,7 +753,7 @@ test('web handoff sends device names rather than browser-specific IDs', async t 
   await p.route('**/api/pet/open', route => { received = route.request().postDataJSON(); return route.fulfill({ json: { ok: true } }); });
   await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
   await p.locator('#petAway').waitFor({ state: 'visible' });
-  assert.deepEqual(received, { power: false, mic: false, voice_output: true, audio: { mic: 'USB microphone', speaker: 'Headphones' } });
+  assert.deepEqual(received, { power: false, mic: false, voice_output: true, audio: { mic: 'USB microphone', speaker: 'Headphones' }, camera: '' });
 });
 
 test('a pick the page cannot name moves as the system default, with a notice, and stays saved', async t => {
@@ -732,7 +769,7 @@ test('a pick the page cannot name moves as the system default, with a notice, an
     await p.route('**/api/pet/open', route => { received = route.request().postDataJSON(); return route.fulfill({ json: { ok: true } }); });
     await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
     await p.locator('#petAway').waitFor({ state: 'visible' });
-    assert.deepEqual(received, { power: false, mic: false, voice_output: true, audio });
+    assert.deepEqual(received, { power: false, mic: false, voice_output: true, audio, camera: '' });
     assert.match(await p.locator('.oa-toast').textContent(), notice);
     assert.equal(await p.evaluate(() => localStorage.getItem('openamika-micDevice')), savedDevices.mic);
   }
@@ -786,7 +823,7 @@ test('missing or ambiguous devices and output failures reject the native handoff
   }
 });
 
-test('failed pet opening keeps the webcam on; returning from a successful move leaves it off', async t => {
+test('the webcam stays on through a failed move, a successful one, and her way back', async t => {
   const p = await open(t, undefined, 1, true, { petInfo: localPet });
   let success = false;
   await p.route('**/api/pet/open', route => route.fulfill({ json: { ok: success, reason: 'Audio device unavailable' } }));
@@ -798,10 +835,12 @@ test('failed pet opening keeps the webcam on; returning from a successful move l
   assert.equal(await p.evaluate(() => fixture.streams[0].getVideoTracks()[0].readyState), 'live');
   success = true;
   await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
-  await p.locator('#petAway').waitFor({ state: 'visible' }); await noTracks(p);
+  await p.locator('#petAway').waitFor({ state: 'visible' });
+  await pressed(p, 'camBtn', true);
   await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
-  await pressed(p, 'camBtn', false);
-  assert.equal(await p.evaluate(() => fixture.requests.length), 1, 'camera was not reopened on return');
+  await pressed(p, 'camBtn', true);
+  assert.equal(await p.evaluate(() => fixture.streams[0].getVideoTracks()[0].readyState), 'live');
+  assert.equal(await p.evaluate(() => fixture.requests.length), 1, 'one camera all the way: it was never opened again');
 });
 
 test('scene, expand menu, and transcript dismiss with focus restored; draft text survives', async t => {
@@ -1146,7 +1185,7 @@ test('pet stage fills its window transparently and keeps only pet controls', asy
   assert.equal(await p.locator('.u-main').isHidden(), true);
   assert.equal(await p.locator('#stageArea').evaluate(e => e.parentElement === document.body), true);
   assert.equal(await p.locator('#stageCanvas').evaluate(e => e.classList.contains('pywebview-drag-region')), true);
-  for (const [width, height] of [[320, 560], [160, 240], [480, 800]]) {
+  for (const [width, height] of [[320, 560], [301, 527], [300, 525], [229, 401], [222, 389], [160, 240], [480, 800]]) {
     await p.setViewportSize({ width, height });
     const box = await p.locator('#stageArea').boundingBox();
     assert.deepEqual(box, { x: 0, y: 0, width, height });
@@ -1159,15 +1198,19 @@ test('pet stage fills its window transparently and keeps only pet controls', asy
     await p.locator('#powerBtn').focus();
     const bar = await p.locator('.pet-bar').boundingBox();
     assert.ok(bar.x >= 0 && bar.x + bar.width <= width, 'all controls fit at ' + width);
+    assert.ok(bar.y >= 0 && bar.y + bar.height <= height, 'and above her feet at ' + height);
+    const shown = [];
     for (const button of await p.locator('.pet-bar > button').all()) {
       await p.waitForFunction(e => getComputedStyle(e).opacity === '1', await button.elementHandle());
+      const own = await button.boundingBox();
+      assert.ok(own.x >= bar.x && own.x + own.width <= bar.x + bar.width, 'inside the bar at ' + width);
+      shown.push(await button.evaluate(e => e.id || e.title.split(' (')[0]));
     }
+    assert.deepEqual(shown, ['powerBtn', 'micBtn', 'camBtn', 'screenBtn', 'Open the full page', 'Close her window']);
   }
-  // Page-only shortcuts cannot silently turn on the pet's hidden camera or change the browser's model lock.
+  // Page-only shortcuts change nothing in the pet, not the browser's model lock either.
   const lock = await p.evaluate(() => localStorage.getItem('openamika-stageLocked'));
-  for (const key of ['c', 's', 'w', 'f', 'l']) await p.keyboard.press(key);
-  assert.equal(await p.evaluate(() => fixture.requests.length), 0);
-  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 0, 'her desktop window shares no screen');
+  for (const key of ['w', 'f', 'l']) await p.keyboard.press(key);
   assert.equal(await p.locator('#stageArea').evaluate(e => e.classList.contains('u-big')), false);
   assert.equal(await p.evaluate(() => localStorage.getItem('openamika-stageLocked')), lock);
   await p.clock.install();
@@ -1301,7 +1344,7 @@ test('Share screen sits next to the camera and sends her the screen apart from t
   await toastSays(p, 'Screen shared');
   // her frames: JPEG pictures on a socket of their own, the 1920x1080 screen shrunk to 1280 wide
   await p.waitForFunction(() => fixture.sockets.at(-1).sent.length >= 1);
-  assert.equal(await p.evaluate(() => fixture.sockets.at(-1).url), 'ws://localhost:53999/ws/camera?source=screen');
+  assert.match(await p.evaluate(() => fixture.sockets.at(-1).url), /^ws:\/\/localhost:53999\/ws\/camera\?source=screen&by=[a-z0-9]{1,32}&surface=$/);
   const frame = await p.evaluate(async () => {
     const data = fixture.sockets.at(-1).sent[0];
     const picture = await createImageBitmap(new Blob([data], { type: 'image/jpeg' }));
@@ -1310,7 +1353,9 @@ test('Share screen sits next to the camera and sends her the screen apart from t
   assert.deepEqual(frame, { binary: true, jpeg: [0xff, 0xd8], size: [1280, 720] });
   // the camera goes on beside it, on its own socket, and the screen can stop without it
   await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
-  assert.deepEqual(await p.evaluate(() => fixture.sockets.map(s => s.url.split('/ws/')[1])), ['camera?source=screen', 'camera']);
+  const windows = await p.evaluate(() => fixture.sockets.map(s => s.url.split('/ws/')[1]));
+  const by = windows[1].split('by=')[1];
+  assert.deepEqual(windows, ['camera?source=screen&by=' + by + '&surface=', 'camera?by=' + by], 'both name the window they come from');
   await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
   await noScreens(p);
   await toastSays(p, "Screen sharing off — she can't see your screen anymore.");
@@ -1392,7 +1437,7 @@ test('the first picture leaves as soon as the socket is open', async t => {
   await p.waitForFunction(() => fixture.sockets.at(-1).sent.length >= 1, null, { timeout: 600 });    // not a second later
 });
 
-test('a second click and a move to the desktop while the picker is open share nothing', async t => {
+test('a second click while the picker is open shares nothing; a move to the desktop does not stop the choice', async t => {
   const p = await open(t, undefined, 1, true, { petInfo: localPet });
   await p.route('**/api/pet/open', route => route.fulfill({ json: { ok: true } }));
   await p.route('**/api/pet/close', route => route.fulfill({ json: { ok: true, had_session: false } }));
@@ -1410,10 +1455,9 @@ test('a second click and a move to the desktop while the picker is open share no
   await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();   // she moves to the desktop meanwhile
   await p.locator('#petAway').waitFor({ state: 'visible' });
   await p.evaluate(() => fixture.pendingScreen.shift()());
-  await p.waitForFunction(() => fixture.screens.length === 2);
-  await noScreens(p);
-  assert.equal(await screenSockets(p), 0);
-  assert.equal(await p.locator('#screenBadge').isHidden(), true);
+  await pressed(p, 'screenBtn', true);                               // the screen picked at last: she sees it out there
+  assert.equal(await screenSockets(p), 1);
+  assert.equal(await p.locator('#screenBadge').isVisible(), true);
 });
 
 test('a system that forbids screen recording is named as the reason', async t => {
@@ -1488,19 +1532,424 @@ test('the hover text says what she sees on the screen, apart from what the camer
   assert.equal(await p.locator('#screenBtn').getAttribute('title'), 'Share your screen — let her see it (S)');
 });
 
-test('moving her to the desktop ends the share; coming back leaves it off', async t => {
+// ── the camera, a shared screen and her desktop window, all together ──
+const petRoutes = async p => {
+  const her = { out: false };              // the page asks every 2.5 seconds whether her window is still open
+  await p.route('**/api/pet', route => route.fulfill({ json: { ...localPet, running: her.out } }));
+  await p.route('**/api/pet/open', route => { her.out = true; return route.fulfill({ json: { ok: true } }); });
+  await p.route('**/api/pet/close', route => { her.out = false; return route.fulfill({ json: { ok: true, had_session: false } }); });
+  return her;
+};
+const lookAway = (p, hidden) => p.evaluate(hidden => {            // her tab goes to the background, or is looked at again
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+  document.dispatchEvent(new Event('visibilitychange'));
+}, hidden);
+const outToTheDesktop = async p => { await p.locator('#petDockBtn').click(); await p.locator('#petAway').waitFor({ state: 'visible' }); };
+const sentBy = (p, source) => p.evaluate(source => fixture.sockets.filter(s => s.url.includes('/ws/camera?' + (source === 'screen' ? 'source=screen' : 'by=')))
+  .map(s => [s.readyState, s.sent.length]), source);
+
+test('the camera and a shared screen go on while she is on the desktop, with their buttons, and when she is back', async t => {
+  for (const [width, height] of [[1440, 900], [560, 915], [480, 800]]) {
+    const p = await open(t, { width, height }, 1, true, { petInfo: localPet });
+    await petRoutes(p);
+    await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+    await p.waitForFunction(() => fixture.sockets.length === 2 && fixture.sockets.every(s => s.sent.length));
+    await outToTheDesktop(p);
+    // her pictures go on, on the same two sockets
+    const before = [...await sentBy(p, 'camera'), ...await sentBy(p, 'screen')];
+    await p.waitForFunction(counts => fixture.sockets.every(s => s.readyState === 1 && s.sent.length > Math.max(...counts)), before.map(x => x[1]));
+    assert.equal(await p.evaluate(() => fixture.sockets.length), 2);
+    // of the dock only the two buttons are left, above the note, with your preview and the badge; nothing else reacts
+    const dock = await p.evaluate(() => [...document.querySelectorAll('.u-dock > *')].filter(e => e.offsetParent).map(e => e.id));
+    assert.deepEqual(dock, ['camBtn', 'screenBtn']);
+    for (const id of ['camBtn', 'screenBtn', 'camPip', 'screenBadge', 'petBackBtn']) {
+      const top = await p.evaluate(id => { const r = document.getElementById(id).getBoundingClientRect();
+        const e = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2); return !!e && document.getElementById(id).contains(e); }, id);
+      assert.equal(top || id === 'screenBadge', true, id + ' is on top and can be pressed at ' + width);
+      assert.equal(await p.locator('#' + id).isVisible(), true, id + ' at ' + width);
+    }
+    assert.deepEqual(await p.evaluate(() => [...stageArea.children].filter(e => !e.inert && !e.hidden).map(e => e.id || e.className.split(' ')[0])),
+      ['petAway', 'camPip', 'u-dock']);
+    const [back, bar] = await Promise.all(['#petBackBtn', '.u-dock'].map(s => p.locator(s).boundingBox()));
+    assert.ok(back.y + back.height <= bar.y, 'the dock does not cover the way back');
+    const covered = await p.evaluate(() => {
+      const pip = camPip.getBoundingClientRect();
+      return [...petAway.children].flatMap(e => { const r = document.createRange(); r.selectNodeContents(e); return [...r.getClientRects()]; })
+        .filter(r => r.right > pip.left && r.left < pip.right && r.bottom > pip.top && r.top < pip.bottom).length;
+    });
+    assert.equal(covered, 0, 'your preview covers no word of the note at ' + width);
+    // off and on from here while she is out, by click and by key
+    await p.locator('#camBtn').click(); await pressed(p, 'camBtn', false); await noTracks(p);
+    await toastSays(p, "Camera off — she can't see you anymore.");
+    await p.keyboard.press('s'); await pressed(p, 'screenBtn', false); await noScreens(p);
+    await p.keyboard.press('c'); await pressed(p, 'camBtn', true);
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+    // back in the browser: both are on as before, and the whole dock is there again
+    await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
+    await pressed(p, 'camBtn', true); await pressed(p, 'screenBtn', true);
+    assert.equal(await p.locator('#sayInput').isVisible() && await p.locator('#powerBtn').isVisible(), true);
+    assert.equal(await p.evaluate(() => fixture.streams.at(-1).getVideoTracks()[0].readyState), 'live');
+  }
+});
+
+test('while she is out, your preview is not started over by every question about her other window', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet, fast: true });
+  await petRoutes(p);
+  const other = await otherWindow(p, { camera: null, screen: null });
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  await outToTheDesktop(p);
+  await p.waitForFunction(() => camPipVideo.currentTime > 0.2);
+  await p.evaluate(() => { window.startedOver = 0; for (const e of ['emptied', 'loadstart']) camPipVideo.addEventListener(e, () => window.startedOver++); });
+  const asked = other.asked;
+  while (other.asked < asked + 3) await p.waitForTimeout(50);          // it asks every 2.5 seconds
+  assert.equal(await p.evaluate(() => startedOver), 0);
+  await pressed(p, 'camBtn', true);
+});
+
+test('your preview stays in your hand while you drag it, also while she is out', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet, fast: true });
+  await petRoutes(p);
+  const other = await otherWindow(p, { camera: null, screen: null });
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true); await outToTheDesktop(p);
+  const answers = async count => { const from = other.asked; while (other.asked < from + count) await p.waitForTimeout(50);
+    await p.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))); };
+  await answers(2);
+  const from = await p.locator('#camPip').boundingBox();
+  await p.mouse.move(from.x + 30, from.y + 30); await p.mouse.down(); await p.mouse.move(from.x + 330, from.y + 230, { steps: 5 });
+  for (const where of ['held still', 'let go']) {
+    await answers(3);
+    const now = await p.locator('#camPip').boundingBox();
+    assert.ok(Math.abs(now.x - from.x - 300) <= 1 && Math.abs(now.y - from.y - 200) <= 1, `${where}: ${JSON.stringify([from, now])}`);
+    await p.mouse.up();
+  }
+});
+
+test('the gateway hears whether a whole screen, a window or a tab was shared: only on a whole screen can she stand herself', async t => {
+  const p = await open(t);
+  for (const surface of ['monitor', 'window', 'browser', '']) {                       // '': Firefox does not say it
+    await p.evaluate(surface => { fixture.surface = surface; }, surface);
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+    assert.equal(await p.evaluate(() => new URL(fixture.sockets.at(-1).url).searchParams.get('surface')), surface);
+    await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
+  }
+});
+
+test('what her desktop window shows her is lit on the page and is switched off there', async t => {
   const p = await open(t, undefined, 1, true, { petInfo: localPet });
-  await p.route('**/api/pet/open', route => route.fulfill({ json: { ok: true } }));
-  await p.route('**/api/pet/close', route => route.fulfill({ json: { ok: true, had_session: false } }));
+  await petRoutes(p);
+  const other = await otherWindow(p, { camera: 'a man at a desk', screen: 'a code editor' });
+  await p.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
+  await p.waitForTimeout(200);
+  assert.deepEqual(await lit(p, 'camBtn'), ['false', '#i-cam-off'], 'while she is here, only what this page shows her counts');
+  await outToTheDesktop(p);
+  await pressed(p, 'camBtn', true); await pressed(p, 'screenBtn', true);
+  assert.equal(await p.locator('#camBtn').getAttribute('title'), 'She sees: a man at a desk — Camera on in her other window — press to switch it off (C)');
+  assert.equal(await p.locator('#screenBtn').getAttribute('title'), 'She sees on your screen: a code editor — Your screen is shared from her other window — press to stop it (S)');
+  assert.deepEqual(await p.evaluate(() => [camPip.hidden, screenBadge.hidden]), [true, true], 'the preview and the badge are for what this page shows her');
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', false);
+  await toastSays(p, "Screen sharing off — she can't see your screen anymore.");
+  await pressed(p, 'camBtn', true);
+  await p.keyboard.press('c'); await pressed(p, 'camBtn', false);
+  while (other.stops.length < 2) await p.waitForTimeout(20);
+  assert.deepEqual(other.stops, [['screen', 'stop-sharing'], ['camera', 'stop-sharing']]);
+  assert.deepEqual(await p.evaluate(() => [fixture.requests.length, fixture.screenRequests.length, fixture.sockets.length]), [0, 0, 0], 'nothing was opened here');
+  // off there, on here: now it is this page's
   await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
-  await p.locator('#fsBtn').click(); await p.locator('#petBtn').click();
-  await p.locator('#petAway').waitFor({ state: 'visible' }); await noScreens(p);
-  assert.equal(await p.locator('#screenBadge').isHidden(), true);
-  await p.keyboard.press('s');
-  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'nothing is shared while she is away');
+  assert.equal(await screenSockets(p), 1);
+  other.camera = 'a man at a desk';
+  await p.waitForFunction(() => camBtn.getAttribute('aria-pressed') === 'true');       // switched on over there again
   await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
-  await pressed(p, 'screenBtn', false);
-  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 1, 'the screen was not shared again on return');
+  await pressed(p, 'camBtn', false); await pressed(p, 'screenBtn', true);
+});
+
+test('a camera or a share of her desktop window that ended with it is named on her way back', async t => {
+  for (const [shows, words] of [[{ camera: null, screen: 'x' }, 'She no longer sees your screen: it was shared from her window.'],
+    [{ camera: 'x', screen: null }, 'She no longer sees you: the camera was on in her window.'],
+    [{ camera: 'x', screen: 'x' }, 'She no longer sees you or your screen: both were on in her window.'], [{ camera: 'x', screen: null, stays: true }, '']]) {
+    const p = await open(t, undefined, 1, true, { petInfo: localPet });
+    const other = await otherWindow(p, shows);
+    await petRoutes(p);
+    await p.route('**/api/pet/close', route => {           // her window is gone, and what it showed her with it
+      if (!shows.stays) other.camera = other.screen = null;                               // (or it was another tab's)
+      return route.fallback();
+    });
+    await outToTheDesktop(p);
+    await pressed(p, shows.camera ? 'camBtn' : 'screenBtn', true);
+    await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
+    if (words) await toastSays(p, words);
+    else { await p.waitForTimeout(300); assert.doesNotMatch(await p.locator('.oa-toast').textContent(), /no longer sees/); }
+    await pressed(p, 'camBtn', false); await pressed(p, 'screenBtn', false);
+  }
+});
+
+test('and so it is when her window is closed out there, whichever the page hears of first', async t => {
+  for (const eyesFirst of [true, false]) {
+    const p = await open(t, undefined, 1, true, { petInfo: localPet, fast: true });
+    const other = await otherWindow(p, { camera: null, screen: 'x' }), her = await petRoutes(p);
+    await outToTheDesktop(p); await pressed(p, 'screenBtn', true);
+    other.screen = null;
+    if (eyesFirst) await pressed(p, 'screenBtn', false);
+    her.out = false; await p.locator('#petAway').waitFor({ state: 'hidden' });
+    await toastSays(p, 'She no longer sees your screen');
+  }
+  const silent = async p => { await p.waitForTimeout(300); assert.doesNotMatch((await p.locator('.oa-toast').allTextContents()).join(), /no longer sees/); };
+  // the tab was in the background all the while: said when you look at it again
+  const back = await open(t, undefined, 1, true, { petInfo: localPet, fast: true });
+  const there = await otherWindow(back, { camera: null, screen: 'x' }), window = await petRoutes(back);
+  await outToTheDesktop(back); await pressed(back, 'screenBtn', true); await lookAway(back, true); await back.waitForTimeout(1200);
+  there.screen = null; window.out = false; await back.locator('#petAway').waitFor({ state: 'hidden' }); await silent(back);
+  await lookAway(back, false); await toastSays(back, 'She no longer sees your screen');
+  // stopped out there long before her window was closed: no news
+  const old = await open(t, undefined, 1, true, { petInfo: localPet, fast: true });
+  const it = await otherWindow(old, { camera: null, screen: 'x' }), her = await petRoutes(old);
+  await outToTheDesktop(old); await pressed(old, 'screenBtn', true); it.screen = null;
+  const asked = it.asked; while (it.asked < asked + 6) await old.waitForTimeout(50);
+  her.out = false; await old.locator('#petAway').waitFor({ state: 'hidden' }); await silent(old);
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await otherWindow(p, { camera: null, screen: 'x' }); await petRoutes(p); await outToTheDesktop(p);
+  await pressed(p, 'screenBtn', true); await p.locator('#screenBtn').click(); await toastSays(p, 'Screen sharing off');   // from here
+  await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' }); await silent(p);
+});
+
+test('the gateway says why a camera or a share ended: another window took it over, or switched it off', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await petRoutes(p); await outToTheDesktop(p);
+  for (const [button, code, words] of [['camBtn', 4001, 'Camera off here — another window shows her one now.'],
+    ['camBtn', 4002, 'Camera off — switched off in her other window.'], ['screenBtn', 4001, 'Screen sharing off here — another window shows her one now.'],
+    ['screenBtn', 4002, 'Screen sharing off — stopped in her other window.'], ['screenBtn', 1006, 'Screen sharing stopped — the connection to her was lost.']]) {
+    await p.locator('#' + button).click(); await pressed(p, button, true);
+    await p.waitForFunction(() => fixture.sockets.at(-1).readyState === 1 && fixture.sockets.at(-1).sent.length);
+    await p.evaluate(code => { const s = fixture.sockets.at(-1); s.readyState = 3; s.onclose({ code }); }, code);
+    await pressed(p, button, false); await toastSays(p, words);
+    await noTracks(p); await noScreens(p);
+  }
+});
+
+test('her desktop window has the camera and Share screen: they work there and stay in sight while they are on', async t => {
+  const p = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true });
+  assert.deepEqual([await lit(p, 'camBtn'), await lit(p, 'screenBtn')], [['false', '#i-cam-off'], ['false', '#i-screen-off']]);
+  await p.locator('#stageCanvas').hover({ position: { x: 100, y: 100 } });
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  await p.keyboard.press('s'); await pressed(p, 'screenBtn', true);
+  await p.waitForFunction(() => fixture.sockets.length === 2 && fixture.sockets.every(s => s.sent.length >= 1));
+  assert.deepEqual(await p.evaluate(() => fixture.sockets.map(s => s.url.split('/ws/')[1].split('by=')[0])), ['camera?', 'camera?source=screen&']);
+  assert.deepEqual(await p.evaluate(() => fixture.screenRequests), [{ video: { frameRate: { ideal: 4, max: 8 } }, audio: false, selfBrowserSurface: 'exclude' }]);
+  assert.equal(await p.evaluate(() => camPipVideo.srcObject), null, 'no preview is played behind her');
+  await p.evaluate(() => document.activeElement.blur());
+  await p.mouse.move(-10, -10);
+  await p.waitForFunction(() => getComputedStyle(powerBtn).opacity === '0');
+  for (const id of ['camBtn', 'screenBtn']) await p.waitForFunction(id => getComputedStyle(document.getElementById(id)).opacity === '1', id);
+  await p.keyboard.press('c'); await pressed(p, 'camBtn', false); await noTracks(p);
+  await p.keyboard.press('s'); await pressed(p, 'screenBtn', false); await noScreens(p);
+  await p.waitForFunction(() => ['camBtn', 'screenBtn'].every(id => getComputedStyle(document.getElementById(id)).opacity === '0'));
+});
+
+test('what the page in the browser shows her is lit in her desktop window and is switched off there', async t => {
+  const p = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true,
+    vision: { enabled: true, camera_by: 'page1', description: 'a man at a desk', screen_by: 'page1', screen_description: 'a code editor' } });
+  await pressed(p, 'camBtn', true); await pressed(p, 'screenBtn', true);          // known from the start, without a hover
+  for (const id of ['camBtn', 'screenBtn']) await p.waitForFunction(id => getComputedStyle(document.getElementById(id)).opacity === '1', id);
+  assert.match(await p.locator('#screenBtn').getAttribute('title'), /^She sees on your screen: a code editor — .*other window — press to stop it \(S\)$/);
+  const other = await otherWindow(p, { camera: 'a man at a desk', screen: 'a code editor' });
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', false);
+  while (!other.stops.length) await p.waitForTimeout(20);
+  assert.deepEqual(other.stops, [['camera', 'stop-sharing']]);
+  assert.equal(await p.evaluate(() => fixture.requests.length), 0, 'the camera is not opened twice');
+  await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);           // and now from here
+  assert.equal(await p.evaluate(() => fixture.requests.length), 1);
+  other.screen = null;                                                           // stopped in the browser meanwhile
+  await p.mouse.move(-10, -10); await p.mouse.move(150, 200);                     // the bar comes up: it is asked for at once
+  await p.waitForFunction(() => screenBtn.getAttribute('aria-pressed') === 'false', null, { timeout: 4000 });
+  other.camera = 'a man at a desk';                                              // another window takes the camera over:
+  await p.evaluate(() => { const s = fixture.sockets.at(-1); s.readyState = 3; s.onclose({ code: 4001 }); });    // at once, too
+  await p.waitForFunction(() => camBtn.title.includes('other window'), null, { timeout: 4000 });
+});
+
+test('each window knows its own camera and its own share from those of the other one', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await petRoutes(p);
+  let by = () => null, asked = 0, stop = null;                                   // whose camera and whose screen she sees
+  await p.route('**/api/vision*', async route => { asked++; const who = await by(); await route.fulfill({ json: { enabled: true, camera_by: who, description: '', screen_by: who, screen_description: '' } }); });
+  await p.route('**/api/vision/stop', async route => { await new Promise(resolve => { stop = resolve; }); await route.fulfill({ json: { ok: true, stopped: true } }); });
+  const look = async () => {                                                      // now, not at the next one in 2.5 seconds
+    const from = asked; await p.evaluate(() => { document.dispatchEvent(new Event('visibilitychange')); });
+    while (asked === from) await p.waitForTimeout(20);
+    await p.waitForTimeout(80);
+  };
+  await outToTheDesktop(p);
+  // her other window starts one while the browser here still asks for the camera: the newest one wins, this one
+  await p.evaluate(() => { fixture.holdMedia = true; fixture.holdScreen = true; });
+  await p.locator('#camBtn').click(); await p.locator('#screenBtn').click();
+  await p.waitForFunction(() => fixture.pending.length === 1 && fixture.pendingScreen.length === 1);
+  by = () => 'other1'; await look(); await pressed(p, 'camBtn', true); await pressed(p, 'screenBtn', true);
+  await p.evaluate(() => { fixture.pending.shift()(); fixture.pendingScreen.shift()(); fixture.holdMedia = fixture.holdScreen = false; });
+  await p.waitForFunction(() => fixture.sockets.length === 2 && fixture.sockets.every(s => s.sent.length));
+  const own = await p.evaluate(() => new URL(fixture.sockets[0].url).searchParams.get('by'));
+  assert.match(own, /^[a-z0-9]{1,32}$/); assert.equal(await p.evaluate(() => new URL(fixture.sockets[1].url).searchParams.get('by')), own);
+  await look();                                                                   // an answer from before this page took over
+  for (const id of ['camBtn', 'screenBtn']) {
+    await p.locator('#' + id).click(); assert.equal((await lit(p, id))[0], 'false', 'off is off at once');
+  }
+  by = () => own; await look();                                                 // the gateway still names this page
+  for (const id of ['camBtn', 'screenBtn']) assert.equal((await lit(p, id))[0], 'false', 'its own is not the other one\'s');
+  // the other window's: off at once here, before the gateway has answered
+  by = () => 'other1'; await look(); await pressed(p, 'camBtn', true); await p.locator('#camBtn').click();
+  assert.equal((await lit(p, 'camBtn'))[0], 'false'); while (!stop) await p.waitForTimeout(20); by = () => null; stop();
+  await look(); assert.equal((await lit(p, 'camBtn'))[0], 'false');
+  // an answer that was on its way when it was ended from here is an old one
+  const waiting = []; stop = null;
+  by = () => 'other1'; await look(); await pressed(p, 'screenBtn', true);
+  by = () => new Promise(resolve => { waiting.push(resolve); }); await look();
+  await p.locator('#screenBtn').click(); while (!stop) await p.waitForTimeout(20);
+  waiting.splice(0).forEach(answer => answer('other1')); await p.waitForTimeout(200);
+  assert.equal((await lit(p, 'screenBtn'))[0], 'false', 'not lit again by what was true before');
+  by = () => null; stop(); await look();
+  // an answer that comes when she is back already counts for nothing
+  by = () => new Promise(resolve => { waiting.push(resolve); });
+  await look(); const late = waiting.splice(0);
+  await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' });
+  late.forEach(answer => answer('other1')); await p.waitForTimeout(300); assert.equal((await lit(p, 'camBtn'))[0], 'false');
+});
+
+test('a stop that did not work is said, and both windows go on asking by themselves', async t => {
+  for (const [viewport, options] of [[undefined, { petInfo: localPet, fast: true }], [{ width: 320, height: 560 }, { pet: true, host: true, fast: true, vision: { enabled: true, camera_by: null, screen_by: null } }]]) {
+    const p = await open(t, viewport, 1, true, options); if (!options.pet) await petRoutes(p);
+    const other = await otherWindow(p, { camera: null, screen: 'a code editor' });
+    await p.route('**/api/vision/stop', route => route.fulfill({ status: 403, json: { error: 'Not from here.' } }));
+    if (!options.pet) await outToTheDesktop(p);
+    await pressed(p, 'screenBtn', true);                                           // no hover, no click
+    await p.locator('#screenBtn').click(); await toastSays(p, 'Not from here.'); await pressed(p, 'screenBtn', true);  // it is still on
+    other.screen = null; await pressed(p, 'screenBtn', false);
+  }
+});
+
+test('a hidden tab asks nothing about her other window, and at once when you look at it again', async t => {
+  const p = await open(t, undefined, 1, true, { petInfo: localPet });
+  await petRoutes(p); const other = await otherWindow(p, { camera: null, screen: null });
+  await outToTheDesktop(p);
+  await lookAway(p, true); await p.waitForTimeout(200); const asked = other.asked; other.screen = 'a code editor';
+  await p.waitForTimeout(3200); assert.equal(other.asked, asked);
+  await lookAway(p, false); await p.waitForFunction(() => screenBtn.getAttribute('aria-pressed') === 'true', null, { timeout: 1500 });
+});
+
+test('your preview keeps clear of the dock when she moves out and when she comes back', async t => {
+  const p = await open(t, { width: 560, height: 915 }, 1, true, { petInfo: localPet });
+  await petRoutes(p); await p.locator('#camBtn').click(); await pressed(p, 'camBtn', true);
+  await p.locator('#camPip').focus(); for (let i = 0; i < 60; i++) await p.keyboard.press('ArrowDown');       // as low as it goes
+  const gap = () => p.evaluate(() => document.querySelector('.u-dock').getBoundingClientRect().top - camPip.getBoundingClientRect().bottom);
+  const near = () => p.waitForFunction(() => { const g = document.querySelector('.u-dock').getBoundingClientRect().top - camPip.getBoundingClientRect().bottom; return g >= 0 && g < 14; });
+  await near(); const [before] = [await p.locator('.u-dock').boundingBox()];
+  await outToTheDesktop(p); await near();
+  const out = await p.locator('.u-dock').boundingBox(); assert.ok(out.y > before.y, `the dock is lower while she is out: ${before.y} ${out.y}`);
+  await p.locator('#petBackBtn').click(); await p.locator('#petAway').waitFor({ state: 'hidden' }); await near();
+  assert.ok(await gap() >= 0);
+});
+
+test('her desktop window makes room for the share picker, she keeps her place and size, and it goes back', async t => {
+  for (const [place, chosen, x, y] of [[{ right: 0, bottom: 0 }, true, 340, 20], [{ left: 0, top: 0 }, true, 0, 0], [{ right: 0, bottom: 0 }, false, 340, 20],
+    [{ left: 0, bottom: 460.5 }, true, 0, -440.5]]) {                             // the last: only her feet are on the screen
+    const p = await open(t, { width: 320, height: 540 }, 1, true, { pet: true, host: true, room: { place } });
+    await p.evaluate(() => { fixture.holdScreen = true; });
+    await p.locator('#screenBtn').click();
+    await p.waitForFunction(() => fixture.pendingScreen.length === 1);
+    assert.deepEqual(await p.evaluate(() => fixture.hostCalls), [['room', 660, 560], ['make_room', 660, 560]], 'room first, then the picker');
+    assert.deepEqual(await p.evaluate(() => [innerWidth, innerHeight]), [660, 560]);
+    const at = await p.locator('#stageArea').boundingBox();
+    assert.deepEqual(at, { x, y, width: 320, height: 540 });
+    await p.evaluate(chosen => { if (!chosen) fixture.refuseScreen = 'NotAllowedError'; fixture.pendingScreen.shift()(); }, chosen);
+    await p.waitForFunction(() => innerWidth === 320 && !stageArea.classList.contains('pet-room'));
+    assert.deepEqual(await p.evaluate(() => fixture.hostCalls.map(c => c[0])), ['room', 'make_room', 'end_room']);
+    assert.deepEqual(await p.locator('#stageArea').boundingBox(), { x: 0, y: 0, width: 320, height: 540 });
+    assert.equal(await p.locator('#stageArea').getAttribute('style') || '', '');
+    await pressed(p, 'screenBtn', chosen);
+    if (!chosen) await toastSays(p, 'No screen was shared.');
+  }
+});
+
+test('a large window that reaches above the screen only gets lower for the picker', async t => {
+  const p = await open(t, { width: 900, height: 1200 }, 1, true, { pet: true, host: true, room: { place: { right: 0, bottom: 0 }, size: { width: 900, height: 850 }, late: 250 } });
+  await p.evaluate(() => {                                                        // no way out by waiting: it has to see the change
+    const later = window.setTimeout; window.setTimeout = (run, ms, ...rest) => ms === 700 ? 0 : later(run, ms, ...rest);
+    fixture.holdScreen = true;
+  });
+  await p.locator('#screenBtn').click(); await p.waitForFunction(() => fixture.pendingScreen.length === 1);
+  assert.equal(await p.evaluate(() => innerHeight), 850, 'the picker opens in the window as it is then');
+  assert.deepEqual(await p.locator('#stageArea').boundingBox(), { x: 0, y: -350, width: 900, height: 1200 });
+  await p.evaluate(() => fixture.pendingScreen.shift()()); await p.waitForFunction(() => fixture.hostCalls.length === 3);
+  assert.deepEqual(await p.evaluate(() => [innerHeight, stageArea.classList.contains('pet-room')]), [850, true], 'she keeps her place until the window is hers again');
+  await pressed(p, 'screenBtn', true);
+  await p.waitForFunction(() => innerHeight === 1200 && !stageArea.classList.contains('pet-room'));
+  assert.deepEqual(await p.locator('#stageArea').boundingBox(), { x: 0, y: 0, width: 900, height: 1200 });
+});
+
+test('a large window of hers needs no room, and one that cannot make any still shares', async t => {
+  const p = await open(t, { width: 700, height: 620 }, 1, true, { pet: true, host: true, room: { place: null } });
+  await p.locator('#screenBtn').click(); await pressed(p, 'screenBtn', true);
+  assert.deepEqual(await p.evaluate(() => fixture.hostCalls.map(c => c[0])), ['room']);
+  const q = await open(t, { width: 320, height: 540 }, 1, true, { pet: true, host: true, room: { place: { right: 0, bottom: 0 } } });
+  await q.evaluate(() => { for (const name of ['make_room', 'end_room']) window.pywebview.api[name] = async () => { throw new Error('no window'); }; });
+  await q.locator('#screenBtn').click(); await pressed(q, 'screenBtn', true);
+  await q.waitForFunction(() => !stageArea.classList.contains('pet-room'));
+  assert.equal(await q.locator('#stageArea').getAttribute('style') || '', '');
+});
+
+test('her window on Linux has no share picker: the button is there only to stop what the page shares', async t => {
+  const userAgent = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) QtWebEngine/6.10.1 Chrome/134.0.6998.208 Safari/537.36';
+  const p = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true, platform: 'qtwebengine', userAgent });
+  const other = await otherWindow(p, { camera: null, screen: null });
+  assert.equal(await p.locator('#screenBtn').isHidden(), true);
+  await p.keyboard.press('s');
+  assert.equal(await p.evaluate(() => fixture.screenRequests.length), 0);
+  await p.keyboard.press('c'); await pressed(p, 'camBtn', true);                  // the camera is hers there too
+  other.screen = 'a code editor';                                                // shared from the page
+  await p.mouse.move(-10, -10); await p.mouse.move(150, 200);
+  await pressed(p, 'screenBtn', true);
+  assert.equal(await p.locator('#screenBtn').isVisible(), true);
+  await p.locator('#screenBtn').click();
+  while (!other.stops.length) await p.waitForTimeout(20);
+  assert.deepEqual(other.stops, [['screen', 'stop-sharing']]);
+  await p.waitForFunction(() => screenBtn.hidden);
+});
+
+const twoCameras = [{ kind: 'videoinput', deviceId: 'virtual', label: 'OBS Virtual Camera' }, { kind: 'videoinput', deviceId: 'desk', label: 'USB Camera' }];
+test('the camera picked on the page is the one her desktop window opens, found again by its name', async t => {
+  const page = await open(t, undefined, 1, true, { petInfo: localPet, mediaDevices: twoCameras, savedDevices: { cam: 'desk' } });
+  let received;
+  await page.route('**/api/pet/open', route => { received = route.request().postDataJSON(); return route.fulfill({ json: { ok: true } }); });
+  await outToTheDesktop(page);
+  assert.equal(received.camera, 'USB Camera');
+  // in her window the ids are others, and the names are told only after the first permission: the default camera opens,
+  // and the picked one takes its place
+  for (const known of [false, true]) {
+    const pet = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true, handover: { power: false, mic: false, camera: 'USB Camera' },
+      mediaDevices: twoCameras.map(d => ({ ...d, deviceId: 'pet-' + d.deviceId })) });
+    await pet.waitForFunction(() => localStorage.getItem('openamika-petCamera') === 'USB Camera');
+    await pet.evaluate(known => {
+      const all = navigator.mediaDevices.enumerateDevices, get = navigator.mediaDevices.getUserMedia;
+      navigator.mediaDevices.enumerateDevices = async () => (await all()).map(d => ({ kind: d.kind, deviceId: d.deviceId, label: known || fixture.requests.length ? d.label : '' }));
+      navigator.mediaDevices.getUserMedia = c => get({ ...c, video: { width: 320 } }).then(s => { fixture.opened = [...(fixture.opened || []), c.video.deviceId?.exact || 'default']; return s; });
+    }, known);
+    await pet.locator('#camBtn').click(); await pressed(pet, 'camBtn', true);
+    assert.deepEqual(await pet.evaluate(() => fixture.opened), known ? ['pet-desk'] : ['default', 'pet-desk']);
+    assert.equal(await pet.evaluate(() => fixture.streams.filter(s => s.getTracks()[0].readyState === 'live').length), 1);
+  }
+  // it is not connected any more, or two have its name: the default camera, and a word about it (none where this window
+  // is told no names)
+  for (const [labels, words] of [[['OBS Virtual Camera'], 'The camera you picked is not connected — using the system default.'],
+    [['USB Camera', 'USB Camera'], 'Two cameras have the name of the one you picked — using the system default.'], [['', ''], 'Camera on — she can see you now.']]) {
+    const pet = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true, handover: { power: false, mic: false, camera: 'USB Camera' },
+      mediaDevices: labels.map((label, i) => ({ kind: 'videoinput', deviceId: 'pet-' + i, label })) });
+    await pet.waitForFunction(() => localStorage.getItem('openamika-petCamera') === 'USB Camera');
+    await pet.locator('#camBtn').click(); await pressed(pet, 'camBtn', true); await toastSays(pet, words);
+    if (labels[0]) assert.doesNotMatch((await pet.locator('.oa-toast').allTextContents()).join(), /she can see you now/);
+    assert.deepEqual(await pet.evaluate(() => fixture.requests.map(c => c.video.deviceId?.exact || 'default')), ['default']);
+  }
+  // "System default" picked on the page later: the name from before is forgotten
+  const again = await open(t, { width: 320, height: 560 }, 1, true, { pet: true, host: true, handover: { power: false, mic: false, camera: '' }, mediaDevices: twoCameras, savedDevices: { cam: 'virtual' } });
+  await again.waitForFunction(() => fixture.hostCalls.some(c => c[0] === 'handover'));
+  await again.locator('#camBtn').click(); await pressed(again, 'camBtn', true);
+  assert.equal(await again.evaluate(() => OA.devices.get('cam')), '');
 });
 
 test('the dock holds the Share screen button at every width without widening the page', async t => {

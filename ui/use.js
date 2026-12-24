@@ -10,10 +10,10 @@
 
   // ── desktop pet (?pet=1): her stage alone on a transparent, always-on-top window (pet.py, launch.py --pet). The
   // stage leaves the page layout (hidden by the CSS) before her model loads, so the renderer takes the window's size;
-  // power and mic move into a small bar that shows on hover (a live mic stays visible), with "full page" and "close".
-  // Dragging her moves the window and the wheel sizes it: pet.py does both (pywebview's drag region, its js_api).
-  // Not here: the first-run wizard (meet her on the full page first), the subtitles, the background photo, the camera
-  // and the paper doll; every handler below stays wired to the same elements.
+  // power, mic, camera and share screen move into a small bar that shows on hover (what is live stays visible), with
+  // "full page" and "close". Dragging her moves the window and the wheel sizes it: pet.py does both (pywebview's drag
+  // region, its js_api). Not here: the first-run wizard (meet her on the full page first), the subtitles, the
+  // background photo, your camera preview and the paper doll; every handler below stays wired to the same elements.
   if (PET) {
     const stage = $("stageArea");
     document.body.prepend(stage);
@@ -29,7 +29,7 @@
       button.innerHTML = svg;
       return button;
     };
-    const bar = el("div", { class: "pet-bar" }, $("powerBtn"), $("micBtn"),
+    const bar = el("div", { class: "pet-bar" }, $("powerBtn"), $("micBtn"), $("camBtn"), $("screenBtn"),
       icon("Open the full page (closes this window)",
         '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>',
         () => { if (!host("full_page")) location.href = "/use"; }),
@@ -335,6 +335,71 @@
     catch (error) { toast(String(error.message || error), true); }
   });
 
+  // ── one camera and one screen for her two windows ──
+  // She is out in her desktop window or here on the page, and both can show her something: what this page shows her
+  // goes on while she is out, and her window has the two buttons as well. So each knows what the other one shows: its
+  // button is lit here too, and a click switches it off over there (GET /api/vision says whose pictures she sees,
+  // camera_by and screen_by; POST /api/vision/stop ends them). Only while she has two windows: this page asks while
+  // she is out and you look at it, her desktop window when you hover it and now and then.
+  const WINDOW = Math.random().toString(36).slice(2, 12);      // this window's name for the gateway
+  const REPLACED = 4001, STOPPED = 4002;                       // the gateway's close codes (speech/api.py VISION_*)
+  const elsewhere = { camera: false, screen: false };          // on in her other window
+  const seenThere = { camera: "", screen: "" };                // what she sees through it
+  const looksSince = { camera: Infinity, screen: Infinity };   // looks since it was last seen on there (endedWithHer)
+  let eyesTimer = null, eyesStops = 0;
+  function eyesShow() { camShowFeed(); screenShow(); }
+
+  async function refreshEyes() {
+    if (document.hidden) return;                               // visibilitychange asks again
+    const stops = eyesStops;
+    let v = null;
+    try { v = await getJSON("/api/vision?brief=1"); } catch (_) { return; }
+    if (!eyesTimer || stops !== eyesStops) return;             // while the answer was on its way she came back, or one was ended
+    const there = (by) => typeof by === "string" && by !== WINDOW;
+    elsewhere.camera = there(v.camera_by) && !camActive;
+    elsewhere.screen = there(v.screen_by) && !screenActive;
+    seenThere.camera = elsewhere.camera ? v.description || "" : "";
+    seenThere.screen = elsewhere.screen ? v.screen_description || "" : "";
+    for (const source of ["camera", "screen"]) looksSince[source] = elsewhere[source] ? 0 : looksSince[source] + 1;
+    eyesShow();
+  }
+  function watchEyes(on) {
+    clearInterval(eyesTimer);
+    eyesTimer = on ? setInterval(refreshEyes, PET ? 10000 : 2500) : null;
+    if (!on) elsewhere.camera = elsewhere.screen = false;
+    eyesShow();                                                // and your preview keeps clear of the dock, which changed
+    if (on) refreshEyes();
+  }
+  async function stopElsewhere(source) {
+    eyesStops++;
+    elsewhere[source] = false;
+    looksSince[source] = Infinity;
+    eyesShow();
+    try {
+      await postAction("/api/vision/stop", "stop-sharing", { source });
+      toast(source === "camera" ? "Camera off — she can't see you anymore."
+                                : "Screen sharing off — she can't see your screen anymore.");
+    } catch (error) { toast(String(error.message || error), true); }
+    refreshEyes();
+  }
+  // Her window is gone, closed out there or from here, and what was on in it is off now: she looks at nothing, while the
+  // person may think that she still sees their screen. Said when they look at this tab, which can have been in the
+  // background all the while (then nothing was asked, and nothing counted). They may have switched it off there
+  // themselves a moment before: the words are true then too.
+  async function endedWithHer() {
+    if (document.hidden) { document.addEventListener("visibilitychange", endedWithHer, { once: true }); return; }
+    const there = ["camera", "screen"].filter((source) => looksSince[source] <= 3);
+    looksSince.camera = looksSince.screen = Infinity;
+    if (!there.length) return;
+    let v = null;
+    try { v = await getJSON("/api/vision?brief=1"); } catch (_) {}
+    const ended = there.filter((source) => v && v[source + "_by"] === null);      // not another tab's
+    if (!ended.length) return;
+    toast(ended.length > 1 ? "She no longer sees you or your screen: both were on in her window. Switch them on here to go on."
+      : ended[0] === "camera" ? "She no longer sees you: the camera was on in her window. Switch it on here to go on."
+        : "She no longer sees your screen: it was shared from her window. Share it here to go on.");
+  }
+
   // ── camera → she can see (frames go to /ws/camera; the local VLM describes them) ──
   // Front camera (and any desktop webcam): your self-view in the preview box. Back camera (phones): no self-view — the
   // feed becomes her background. Either way the frames she gets come off the same stream, unmirrored.
@@ -347,19 +412,27 @@
 
   function camShowFeed() {
     const back = camActive && camLiveFacing === "environment";
-    camPipVideo.srcObject = camActive && !back ? camStream : null;
-    stageCamVideo.srcObject = back ? camStream : null;
-    if (camActive) (back ? stageCamVideo : camPipVideo).play().catch(() => {});
+    // (a video that is given the same stream again starts over: only when it changes; her desktop window has no preview)
+    const show = (video, on) => {
+      const stream = on && !PET ? camStream : null;
+      if (video.srcObject !== stream) video.srcObject = stream;
+      if (stream) video.play().catch(() => {});
+    };
+    show(camPipVideo, camActive && !back);
+    show(stageCamVideo, back);
     camPip.hidden = !camActive || back;
     $("camBadge").hidden = !back;
     stageArea.classList.toggle("u-cam-back", back);
     stageArea.classList.toggle("cam-live", camActive);
     $("flipBtn").hidden = !(camActive && camCanFlip);
     $("flipBtn").title = back ? "Switch to front camera" : "Switch to back camera";
-    const btn = $("camBtn");
-    btn.setAttribute("aria-pressed", String(camActive));
-    btn.querySelector("use").setAttribute("href", camActive ? "#i-cam" : "#i-cam-off");
-    if (!camActive) btn.title = "Camera off — let her see you (C)";
+    const btn = $("camBtn"), on = camActive || elsewhere.camera;
+    btn.setAttribute("aria-pressed", String(on));
+    btn.querySelector("use").setAttribute("href", on ? "#i-cam" : "#i-cam-off");
+    if (!camActive) {
+      btn.title = !on ? "Camera off — let her see you (C)"
+        : (seenThere.camera ? "She sees: " + seenThere.camera + " — " : "") + "Camera on in her other window — press to switch it off (C)";
+    }
     if (camActive && !back) requestAnimationFrame(placePip);
   }
 
@@ -403,7 +476,8 @@
     const video = { width: { ideal: 640 }, height: { ideal: 480 } };
     let stream;
     try {
-      stream = camFacing ? await openFacing(camFacing, video) : await openMedia("cam", { video, audio: false });
+      stream = camFacing ? await openFacing(camFacing, video)
+        : PET ? await openPetCamera({ video, audio: false }) : await openMedia("cam", { video, audio: false });
     } catch (_) {
       if (request === camRequest) { camStarting = false; toast("Camera unavailable or permission denied.", true); }
       return;
@@ -422,10 +496,17 @@
     if (request !== camRequest) return;
     camStarting = false;
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const socket = camWs = new WebSocket(`${proto}://${location.host}/ws/camera`);
+    const socket = camWs = new WebSocket(`${proto}://${location.host}/ws/camera?by=${WINDOW}`);
     camWs.binaryType = "arraybuffer";
-    camWs.onclose = () => { if (camWs === socket) camStop(true); };
+    camWs.onclose = (event) => {
+      if (camWs !== socket) return;
+      camStop(true);
+      if (event.code === REPLACED) toast("Camera off here — another window shows her one now.");
+      else if (event.code === STOPPED) toast("Camera off — switched off in her other window.");
+      if (eyesTimer) refreshEyes();
+    };
     camActive = true;
+    elsewhere.camera = false;
     camShowFeed();                          // no second getUserMedia: the self-view / background play the same stream
     const canvas = document.createElement("canvas");
     camTimer = setInterval(() => {          // ~2 fps JPEG, plenty for scene description
@@ -453,9 +534,10 @@
     }
   }
 
-  $("camBtn").addEventListener("click", () => {
-    if (petBlocked()) return;
-    if (camActive || camStarting) camStop(); else camStart();
+  $("camBtn").addEventListener("click", () => {       // also while she is on her desktop: she sees it there
+    if (camActive || camStarting) camStop();
+    else if (elsewhere.camera) stopElsewhere("camera");
+    else camStart();
   });
   $("flipBtn").addEventListener("click", () => {
     camFacing = camLiveFacing === "environment" ? "user" : "environment";
@@ -467,8 +549,12 @@
   // ── share screen → she can see what is on it (frames go to /ws/camera?source=screen; the local VLM describes them
   // apart from the camera's, so the camera and a shared screen can be on together) ──
   // The browser's own picker chooses a screen, a window or a tab, and its own bar can end the share: the track then
-  // ends here too. A phone has no screen to share and her desktop window has no dock: the button stays hidden there.
-  const canShareScreen = !PET && !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+  // ends here too. A phone has no screen to share, and Qt WebEngine (her desktop window on Linux) has no picker, though
+  // it has the function: the button stays hidden there, unless her other window shares one (it is ended here then).
+  // The address says what was shared (surface: monitor, window or browser, a tab): on a whole screen of this PC she can
+  // stand herself, in her desktop window, and then she has to know that the figure there is she (speech/api.py).
+  const canShareScreen = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)
+    && !/QtWebEngine/i.test(navigator.userAgent);
   const SCREEN_OFF = "Share your screen — let her see it (S)", SCREEN_ON = "Sharing your screen — she's looking… (S)";
   const NO_VISION = "Vision is disabled — add the vision block in settings.json and relaunch.";
   let screenWs = null, screenStream = null, screenVideo = null, screenTimer = null, screenPoll = null;
@@ -480,11 +566,14 @@
   }
 
   function screenShow() {
-    const btn = $("screenBtn");
-    btn.hidden = !canShareScreen;
-    btn.setAttribute("aria-pressed", String(screenActive));
-    btn.querySelector("use").setAttribute("href", screenActive ? "#i-screen" : "#i-screen-off");
-    if (!screenActive) btn.title = SCREEN_OFF;
+    const btn = $("screenBtn"), on = screenActive || elsewhere.screen;
+    btn.hidden = !canShareScreen && !on;
+    btn.setAttribute("aria-pressed", String(on));
+    btn.querySelector("use").setAttribute("href", on ? "#i-screen" : "#i-screen-off");
+    if (!screenActive) {
+      btn.title = !on ? SCREEN_OFF : (seenThere.screen ? "She sees on your screen: " + seenThere.screen + " — " : "") +
+        "Your screen is shared from her other window — press to stop it (S)";
+    }
     $("screenBadge").hidden = !screenActive;
   }
 
@@ -502,6 +591,40 @@
     if (was && !silent) toast("Screen sharing off — she can't see your screen anymore.");
   }
 
+  // Her desktop window is small, and WebView2 draws the picker inside it, at the top: the window makes room for it on
+  // the screen first (pet.py room, make_room, end_room) and goes back when the person has chosen. It is see-through, so
+  // only the picker shows, and she stays at her size where she stands: room() says how far from the window's sides.
+  const PICKER = { width: 660, height: 560 };
+  async function withRoom(choose) {
+    const api = PET && window.pywebview && window.pywebview.api;
+    if (!api || typeof api.make_room !== "function") return choose();
+    let place = null;
+    try { place = await api.room(PICKER.width, PICKER.height); } catch (_) {}
+    if (!place) return choose();
+    const width = innerWidth, height = innerHeight, own = stageArea.getBoundingClientRect();
+    const sized = (test) => new Promise((resolve) => {
+      const done = () => { clearTimeout(late); window.removeEventListener("resize", look); resolve(); };
+      const look = () => { if (test()) done(); };
+      const late = setTimeout(done, 700);
+      window.addEventListener("resize", look);
+      look();
+    });
+    const pins = { width: own.width, height: own.height, ...place };
+    for (const [name, px] of Object.entries(pins)) stageArea.style.setProperty(name, `${px}px`);
+    stageArea.classList.add("pet-room");
+    try {
+      try {
+        if (await api.make_room(PICKER.width, PICKER.height)) await sized(() => innerWidth !== width || innerHeight !== height);
+      } catch (_) {}                                 // then the picker opens in the window as it is
+      return await choose();
+    } finally {
+      try { await api.end_room(); } catch (_) {}
+      await sized(() => innerWidth === width && innerHeight === height);
+      stageArea.classList.remove("pet-room");
+      for (const name of Object.keys(pins)) stageArea.style.removeProperty(name);
+    }
+  }
+
   async function screenStart() {
     if (screenActive || screenStarting) return;
     if (visionEnabled === false) {            // known before the picker opens; asked again in case it was switched on
@@ -513,11 +636,12 @@
     screenStarting = true;
     let stream;
     try {
-      // asked for at once, before anything is awaited: a browser shows its picker only right after a click or a key.
+      // asked for at once, before anything is awaited: a browser shows its picker only right after a click or a key
+      // (in her desktop window the click still counts after the moment that making room takes).
       // selfBrowserSurface: this tab is left out of the picker (she would look at herself).
-      stream = await navigator.mediaDevices.getDisplayMedia({
+      stream = await withRoom(() => navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 4, max: 8 } }, audio: false, selfBrowserSurface: "exclude",
-      });
+      }));
     } catch (error) {
       if (request === screenRequest) {
         screenStarting = false;
@@ -552,16 +676,24 @@
     if (request !== screenRequest) return;
     if (stream.getVideoTracks().every((t) => t.readyState === "ended")) { screenStop(true); return; }   // it ended meanwhile
     screenStarting = false;
+    let surface = "";                         // "" where the browser does not say it (Firefox)
+    try { surface = stream.getVideoTracks()[0].getSettings().displaySurface || ""; } catch (_) {}
     const proto = location.protocol === "https:" ? "wss" : "ws";
-    const socket = screenWs = new WebSocket(`${proto}://${location.host}/ws/camera?source=screen`);
+    const socket = screenWs = new WebSocket(
+      `${proto}://${location.host}/ws/camera?source=screen&by=${WINDOW}&surface=${encodeURIComponent(surface)}`);
     screenWs.binaryType = "arraybuffer";
     let opened = false;
-    screenWs.onclose = () => {                // not by screenStop (it forgets the socket first): the gateway went away
+    screenWs.onclose = (event) => {           // not by screenStop, which forgets the socket first
       if (screenWs !== socket) return;
       screenStop(true);
-      toast(opened ? "Screen sharing stopped — the connection to her was lost." : "Screen sharing could not start — she did not answer.", true);
+      if (event.code === REPLACED) toast("Screen sharing off here — another window shows her one now.");
+      else if (event.code === STOPPED) toast("Screen sharing off — stopped in her other window.");
+      else toast(opened ? "Screen sharing stopped — the connection to her was lost."       // the gateway went away
+                        : "Screen sharing could not start — she did not answer.", true);
+      if (eyesTimer) refreshEyes();
     };
     screenActive = true;
+    elsewhere.screen = false;
     screenShow();
     const canvas = document.createElement("canvas");
     const sendFrame = () => {                 // one JPEG a second, its longer side 1280 at most: a screen is small things
@@ -594,9 +726,10 @@
     }, 4000);
   }
 
-  $("screenBtn").addEventListener("click", () => {
-    if (petBlocked()) return;
-    if (screenActive || screenStarting) screenStop(); else screenStart();
+  $("screenBtn").addEventListener("click", () => {    // also while she is on her desktop: she sees it there
+    if (screenActive || screenStarting) screenStop();
+    else if (elsewhere.screen) stopElsewhere("screen");
+    else screenStart();
   });
   window.addEventListener("beforeunload", () => screenStop(true));
   screenShow();
@@ -620,7 +753,7 @@
     camPip.style.top = Math.max(b.minY, Math.min(b.maxY, y)) + "px";
   }
   function placePip() {
-    if (camPip.hidden) return;
+    if (camPip.hidden || pipDrag) return;      // not out of your hand
     const b = pipBounds();
     if (!pipPos) { pipMoveTo(12, b.minY); return; }
     pipMoveTo(b.minX + pipPos.fx * (b.maxX - b.minX), b.minY + pipPos.fy * (b.maxY - b.minY));
@@ -775,14 +908,14 @@
       return;
     }
     if (e.repeat || (t && t.closest && t.closest("input, select, textarea, [contenteditable]"))) return;
-    // The pet has no camera or page-layout controls. Keep only its visible mic shortcut.
-    if (PET && key !== "m") return;
+    // Her desktop window has no page-layout controls: only the shortcuts of the buttons in its bar.
+    if (PET && !["m", "c", "s"].includes(key)) return;
     if (key === "w") bigMode ? exitBig() : enterBig("window");
     else if (key === "f" && canFullscreen) bigMode ? exitBig() : enterBig("fullscreen");
     else if (key === "l") setLocked(!locked);
     else if (key === "m") $("micBtn").click();
     else if (key === "c") $("camBtn").click();
-    else if (key === "s" && canShareScreen) $("screenBtn").click();
+    else if (key === "s" && !$("screenBtn").hidden) $("screenBtn").click();
   });
 
   // ── SFX cache ──
@@ -1167,6 +1300,46 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     }
     return { audio, missing };
   }
+  // the camera picked here, by name, for the camera button of her desktop window ("": the system's default, or a pick
+  // whose name this browser does not tell)
+  async function cameraForPet() {
+    const id = devices.get("cam");
+    if (!id) return "";
+    let list = [];
+    try { list = await navigator.mediaDevices.enumerateDevices(); } catch (_) {}
+    const device = list.find((d) => d.kind === "videoinput" && d.deviceId === id);
+    return device && device.label && device.label.length <= 256 ? device.label : "";
+  }
+
+  // In her desktop window: the camera picked on the page that sent her here, found again by its name. Names are told
+  // only after a first permission, so the first time the default camera opens, and the right one takes its place.
+  const PET_CAMERA = "openamika-petCamera";
+  async function openPetCamera(constraints) {
+    let name = "", cameras = [], found = [];
+    try { name = localStorage.getItem(PET_CAMERA) || ""; } catch (_) {}
+    const pick = async () => {
+      let list = [];
+      try { list = await navigator.mediaDevices.enumerateDevices(); } catch (_) {}
+      cameras = list.filter((d) => d.kind === "videoinput");
+      found = cameras.filter((d) => d.label === name);
+      devices.set("cam", name && found.length === 1 ? found[0].deviceId : "");
+      return devices.get("cam");
+    };
+    const known = await pick();
+    const stream = await openMedia("cam", constraints);
+    if (!name || known) return stream;
+    if (!(await pick())) {
+      if (!cameras.some((d) => d.label)) return stream;        // no names are told here: nobody knows which one it is
+      fellBack.add(stream);
+      toast(found.length ? "Two cameras have the name of the one you picked — using the system default."
+                         : "The camera you picked is not connected — using the system default.", true);
+      return stream;
+    }
+    const track = stream.getVideoTracks()[0];
+    if (!track || track.getSettings().deviceId === devices.get("cam")) return stream;
+    stream.getTracks().forEach((t) => t.stop());
+    return openMedia("cam", constraints);
+  }
 
   async function applyPetAudio(audio) {
     const list = Object.values(audio).some(Boolean) ? await navigator.mediaDevices.enumerateDevices() : [];
@@ -1199,7 +1372,9 @@ registerProcessor('pcm-pusher', PCMPusher);`;
   // GET /api/pet says whether this browser is on the PC she runs on (only there does the button show), whether her
   // window is open, and whether its one package is installed. Her dialog session is one at a time, so this page
   // closes its own socket first; her window then switches on what was on here (power, microphone). While she is out
-  // the stage rests ("Amika is on your desktop"), and "Bring her back here" closes her window again.
+  // the stage rests ("Amika is on your desktop"), and "Bring her back here" closes her window again. The camera and a
+  // shared screen do not move: they go on here, she sees them in her window too, and their buttons stay ("one camera
+  // and one screen for her two windows", above).
   let petInfo = null, petTimer = null, petMisses = 0, petSeen = 0, petWorking = false, petMoving = false;
   const petHere = () => !!(petInfo && petInfo.supported && petInfo.local);
 
@@ -1253,7 +1428,8 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     stageArea.classList.toggle("pet-away", out);
     $("petAway").hidden = !out;
     petButtonsShow();
-    for (const child of stageArea.children) if (child.id !== "petAway") child.inert = out;
+    const stays = "#petAway, .u-dock, .u-pip";     // the note, and the camera's and the screen's controls (use.css)
+    for (const child of stageArea.children) if (!child.matches(stays)) child.inert = out;
     if (avatar.setPaused) avatar.setPaused(out);   // nothing of her is drawn here meanwhile
     clearInterval(petTimer);
     petTimer = null;
@@ -1261,11 +1437,13 @@ registerProcessor('pcm-pusher', PCMPusher);`;
       petMisses = 0;
       closePopovers();
       drawerOpen(false);
-      if (camActive || camStarting) camStop(true); // also cancel a pending permission request
-      if (screenActive || screenStarting) screenStop(true);
       $("petAwayTitle").focus();                   // not the button: a stray Space or Enter must not call her back
       petTimer = setInterval(() => refreshPet(true), 2500);     // her window can also close by itself
-    } else petTrigger().focus();
+    } else {
+      petTrigger().focus();
+      endedWithHer();
+    }
+    watchEyes(out);
     if (!wsWanted) setPowerUI("Offline", offHint());
   }
 
@@ -1296,7 +1474,7 @@ registerProcessor('pcm-pusher', PCMPusher);`;
   async function sendToDesktop(enableVoice = false) {
     const voice_output = $("voiceOutToggle").checked || enableVoice;
     if (!voice_output) { showPetVoice(true); return; }
-    const { audio, missing } = await audioForPet();
+    const { audio, missing } = await audioForPet(), camera = await cameraForPet();
     const wasOn = wsWanted, wasMic = micActive || micStarting;
     closePopovers();
     if (bigMode) exitBig();
@@ -1304,7 +1482,9 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     disconnect();
     setPowerUI("Offline", "opening her desktop window…");
     let result = null, failure = "";
-    try { result = await postAction("/api/pet/open", "open-pet", { power: wasOn, mic: wasMic, voice_output, audio }); }
+    try {
+      result = await postAction("/api/pet/open", "open-pet", { power: wasOn, mic: wasMic, voice_output, audio, camera });
+    }
     catch (error) { failure = error.message; }
     petMoving = false;
     if (result && result.ok) {
@@ -1422,9 +1602,17 @@ registerProcessor('pcm-pusher', PCMPusher);`;
     if (result.had_session) connect();             // she was on out there: she is on here again
   });
 
+  if (PET) {
+    watchEyes(true);                               // the page in your browser may be showing her something already
+    stageArea.addEventListener("pointerenter", refreshEyes);
+  }
   if (!PET) {
     refreshPet(true);
-    document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshPet(false); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) return;
+      refreshPet(false);
+      if (eyesTimer) refreshEyes();
+    });
     window.addEventListener("focus", () => refreshPet(false));
   }
 
@@ -1437,6 +1625,9 @@ registerProcessor('pcm-pusher', PCMPusher);`;
       try { state = await window.pywebview.api.handover(); } catch (_) {}
       if (!state) return;
       if (typeof state.voice_output === "boolean") $("voiceOutToggle").checked = state.voice_output;
+      if (typeof state.camera === "string") {
+        try { localStorage.setItem(PET_CAMERA, state.camera); } catch (_) {}
+      }
       const previousAudio = state.audio ? { mic: devices.get("mic"), speaker: devices.get("speaker") } : null;
       try {
         if (state.audio_error) throw new Error(state.audio_error);

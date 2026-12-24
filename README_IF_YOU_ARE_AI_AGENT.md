@@ -913,7 +913,7 @@ migrate_embeddings.py first`), with nothing written.
   `qt.webenginecontext` lines in `pet.log`), `_NET_WM_STATE_ABOVE` and the stacking order after another window is
   raised, `_MOTIF_WM_HINTS` without decorations, a 32-bit visual, screenshots without and with the compositor
   (see-through only with it, and `pet.log` naming the missing one), the zoom, a drag through `start_move()` and the
-  position kept, her microphone for her own origin and not another and no camera for either (Chromium's fake
+  position kept, her microphone and the camera for her own origin and neither for another (Chromium's fake
   devices; each row wants what the page got, a stream or none, and her rule's own answer in `pet.log`, since the
   DOMException alone cannot say who refused), the gateway's guard on what her window sent (the stub answers her page
   with the headers the gateway adds to every page; her page, its POSTs, a read under `/api/` and her dialog socket,
@@ -1093,7 +1093,9 @@ with the longer side at most 1280, and `GET /api/vision` has what she sees there
 only while those frames arrive, and the camera likewise, so a tab that the browser has put to sleep shows her
 nothing; the first frame after such a gap starts her description afresh; a tab that is merely hidden keeps
 sending: measured in Chromium on 2026-12-19, 30 frames in every 30 s through 7.5 minutes hidden, while a page
-without a socket fell to one timer a minute after five), the
+without a socket fell to one timer a minute after five; the same on 2026-12-23 for the camera and a shared screen
+together with her out on the desktop; both go on while she is in her desktop window, which has the two buttons as well,
+§8.2), the
 **Desktop pet** button (in the dock next to Share screen, and the same entry in the stage's expand menu; only in a
 browser on the PC she runs on, §8.2), model picker, the **Her helpers**
 card (jobs in flight; Approve / Deny / Answer / Stop for anything waiting on the person), the **Tool dialogue**
@@ -1368,7 +1370,8 @@ expressions.
   `installing: true` and `install_mb` (what pip has fetched or taken from its cache so far, read from its log), and
   after one that failed `install_error` (`pet_window.install_state()`). `POST /api/pet/open`
   (`X-Build-F-Action: open-pet`, body `{"power": bool, "mic": bool, "voice_output": bool, "audio": {"mic": "device label
-  or empty for default", "speaker": "device label or empty for default"}}`), `/api/pet/close` (`close-pet`) and
+  or empty for default", "speaker": "device label or empty for default"}, "camera": "device label or empty for
+  default"}`; `audio` and `camera` may be left out), `/api/pet/close` (`close-pet`) and
   `/api/pet/install` (`install-pet`: pip installs `brain/requirements-pet.txt` into that Python, output in
   `logs/pet-install.log`; on Windows the answer comes when pip is done, on Linux at once, `{"ok": true, "installing":
   true}`, while pip runs on in a thread of its own, `pet_window.install_start()`: a browser may give up on one request
@@ -1408,18 +1411,51 @@ expressions.
     requires a unique label match, applies its own input/output IDs, and calls `handover_done()` after routing succeeds.
     Missing or ambiguous devices, failed output routing, or failed mic capture close the window and restore the browser
     session; a named mic never silently falls back during the move. `open` waits up to 25 s for this acknowledgement.
+    The picked camera travels the same way (`AMIKA_PET_CAMERA`, the label as JSON), but nothing depends on it: her page
+    there keeps the name (localStorage `openamika-petCamera`) and looks for it when her camera button is pressed
+    (`openPetCamera()`); without exactly one camera of that name it opens the system's default.
     Without an audio transfer, a window that at least exists still counts as open after 25 s. Otherwise the process is
     stopped and the answer names `logs/pet.log`. `--close-with` closes the window when the gateway's process ends
     (waiting on the process handle on Windows, or checking `/proc/<pid>/stat` start jiffies on Linux), so a stopped
     OpenAmika leaves no window behind.
   - *While she is out*: the tab shows "Amika is on your desktop" (`.stage-area.pet-away`: its render loop is paused
-    with `avatar.setPaused`, the camera and a shared screen are stopped, the top bar is hidden; keyboard focus rests on that title, one
-    Tab before **Bring her back here**, so a stray Space or Enter does not call her back) and asks `GET /api/pet`
+    with `avatar.setPaused`, the top bar is hidden, and of the dock only the camera's and Share screen's buttons are
+    left, with their badges and your preview; keyboard focus rests on that title, one Tab before **Bring her back
+    here**, so a stray Space or Enter does not call her back) and asks `GET /api/pet`
     every 2.5 s, since her window can also close by itself; the tab then rests, it does not connect by itself. A tab
     that tries to connect meanwhile gets `{"type": "ai_error", "code": "pet_session"}` and close code 1008 instead
     of the "another tab" message.
+  - *What she sees while she is out* (since v1.1.6; until then the move switched both off): her eyes belong to the
+    gateway (`speech/api.py` `_vision_eyes`), so the camera and a screen that the tab shows her go on, and her turns in
+    her window get what she sees there. Her window has the two buttons too, with the same code (`camStart()`,
+    `screenStart()`). One client per source, the newest one (`_vision_take_over()`: the one before is closed with 4001,
+    its late frames count for nothing, and she is blind there until the new one's first frame). Each window names itself
+    (`/ws/camera?by=<name>`) and asks `GET /api/vision?brief=1` (`camera_by`, `screen_by`): the tab every 2.5 s while
+    she is out and it is visible, her window every 10 s and when the pointer comes in. What the other one has on is
+    lit here too, and a click ends it there (`POST /api/vision/stop`, `stop-sharing`; close code 4002).
+  - *Her window and the share picker*: WebView2 draws `getDisplayMedia()`'s picker inside the window, at the top, in the
+    middle, about 610 px wide: at 320 px it is cut off. So `withRoom()` in `use.js` asks `PetApi.room(660, 560)`, pins
+    her stage where she stands, calls `make_room()`, opens the picker, and `end_room()` puts the window back. `roomy()`
+    in `pet.py` works the rectangle out: all of the picker on the screen's work area, her own place unchanged (a window
+    that reaches above the screen gets lower meanwhile, one that sticks out at a side reaches further to the other).
+    `GeometrySaver.hold()` keeps that size out of `window.json`. WebView2 shows a notice of its own while her window
+    shares (`http://localhost:53000 is sharing a window.`, with **Stop sharing**). Qt WebEngine has no picker: on Linux
+    the button is in her window only while the tab shares, to stop it. (To try the picker in a test:
+    `--auto-select-desktop-capture-source` freezes the page in WebView2; click in the picker instead.)
+  - *She is in the picture* when the whole screen she stands on is shared. `_VISION_ON_DESKTOP` tells her eyes' prompt
+    to leave the figure at the edge alone and her turn that it is she. Only while she can be in it
+    (`_vision_shows_her()`): her window is open (asked at most every 2 s), and the share is a whole screen of this PC.
+    The page names what was shared (`&surface=`, the browser's `displaySurface`), so a character in a shared game window,
+    or on another PC's screen, is not taken for her. Two cases are not told apart: Firefox does not say what was shared
+    (it counts as a whole screen), and on two monitors nobody knows whether it is the one she stands on. Her
+    idle animation is no news to her eyes then either (`"with_her": ["screen"]` in the feed's `prompt_update`;
+    `vision/vlm_service.py`, `GATES["screen"]["restless"]`): a small part of the picture that never rests is left to
+    the slow second look, so a still desktop with her on it is described every ten seconds or so, not every second
+    (measured on a drawn desktop with her real idle pictures: 7 descriptions in 40 s, 36 before); a film or a game over
+    more of the screen counts as before.
   - *The way back*: `close` answers `had_session`; the tab connects again only when she was on in her window. The
-    microphone is not carried back (a browser tab needs a click for it). A window that an elevated process started
+    microphone is not carried back (a browser tab needs a click for it), nor is a camera or a share that her window
+    itself had on: they end with it, and the tab says so. A window that an elevated process started
     cannot be closed by a gateway that runs as the normal user: the answer says so (`Her window was started as
     administrator …`), and its own ✕ closes it.
 - **The window**: pywebview loads `/use?pet=1` (`frameless`, `transparent`, `on_top`, `easy_drag=False`) in WebView2 on
@@ -1512,7 +1548,8 @@ expressions.
     `logs/pet-window/webview`), sets `FramelessWindowHint | WindowStaysOnTopHint`, enables `WA_TranslucentBackground`
     on both `BrowserView` and `BrowserView.webview`, sets a transparent `QColor(0, 0, 0, 0)` page background, sets the
     profile's `persistentPermissionsPolicy` to `AskEveryTime` where Qt has it (6.8+; `ask_every_time()`: Qt keeps no
-    permission answer in her profile folder, so her microphone rule below decides every request), moves
+    permission answer in her profile folder, so her rule for the microphone and the camera below decides every
+    request), moves
     the profile's HTTP cache to `logs/pet-window/webview/http-cache` (Qt's default is
     `~/.cache/<app>/QtWebEngine/pywebview`; pywebview has asked for her page already and the change restarts the
     profile's network side, so her page is asked for again right after it), and places the window from
@@ -1525,8 +1562,9 @@ expressions.
 - **The page** (`<html class="pet">` from an inline script in `use.html`'s head, before the first paint; `use.js`
   "desktop pet"; `openamika.css` `html.pet`): the stage leaves the hidden page layout before her model loads; no nav,
   footer, stage top bar, subtitles, background photo, camera preview, speech bubbles or paper doll, and no first-run
-  wizard (meet her on the full page first). Power and mic move into `.pet-bar` (shown on hover; a live mic stays
-  visible) next to `full page` and `close`. `avatar.init({fixed: true})`: the model is never dragged or zoomed inside
+  wizard (meet her on the full page first). Power, mic, camera and Share screen move into `.pet-bar` (shown on hover; a
+  live mic, camera or share stays visible, also one that the tab in the browser has on) next to `full page` and
+  `close`; the keys M, C and S work there too. `avatar.init({fixed: true})`: the model is never dragged or zoomed inside
   the window and no saved view applies, so she always fills it (her `banks.json` `scale`). Her canvas has the class
   `pywebview-drag-region`: dragging her moves the window (pywebview moves it from the page). Where
   `window.pywebview.platform` is `qtwebengine` (Linux), a left press on her calls `start_move()` instead: its listener
@@ -1540,20 +1578,23 @@ expressions.
   the window stops moving and on close; when its centre is off every screen, 320×560 at the bottom right of the
   primary screen's work area) and `logs/pet-window/webview/` (its WebView2 or Qt6 WebEngine profile: localStorage and a
   cache that holds her model, about 150 MB; on Linux in `webview/http-cache`, and `logs/pet-window` is 0700 there).
-- **Microphone and sound**: on Windows, the window grants WebView2's `Microphone` permission to its own origin only
-  (`PermissionRequested`), when the page asks for it (the person clicked the mic, or the page that sent her to the
-  desktop had it on); every other permission keeps WebView2's prompt. On Linux, pywebview's Qt backend (6.2.1,
+- **Microphone, camera and sound**: on Windows, the window grants WebView2's `Microphone` and `Camera` permissions to
+  its own origin only (`PermissionRequested`), when the page asks for them (the person clicked their button, or the page
+  that sent her to the desktop had the mic on); every other permission keeps WebView2's prompt, and a screen is always
+  chosen in its picker. On Linux, pywebview's Qt backend (6.2.1,
   `webview/platforms/qt.py`, `BrowserView.__init__`) appends `--use-fake-ui-for-media-stream` to
   `QTWEBENGINE_CHROMIUM_FLAGS` right before it creates the web profile, and with that switch Chromium grants
   `getUserMedia` (microphone and camera, any page) without asking Qt. `pet.keep_media_requests_asked()` wraps
   `webview.util.environ_append` before `webview.start()` (qt.py imports it by name) and drops that one switch; every
   other switch, and the person's own value of the variable, stays. `prepare_linux()` then disconnects every handler of
   `featurePermissionRequested` and `permissionRequested` (pywebview's `BrowserView.WebPage.onFeaturePermissionRequested`
-  grants mic and camera to all origins) and grants the microphone to the same origin only, denying all other
-  requests: on Qt 6.8+ through `permissionRequested` (`QWebEnginePermission.grant()` / `deny()`), on an older Qt
-  through `featurePermissionRequested` (`QWebEnginePage.Feature.MediaAudioCapture`). Each request the rule answers
+  grants mic and camera to all origins) and grants the microphone and the camera to the same origin only, denying all
+  other requests: on Qt 6.8+ through `permissionRequested` (`QWebEnginePermission.grant()` / `deny()`), on an older Qt
+  through `featurePermissionRequested` (`QWebEnginePage.Feature.MediaAudioCapture`, `MediaVideoCapture`). Each request
+  the rule answers
   is one line in `logs/pet.log` (`permission_line()`: `pet: http://localhost:53000 asked for MediaAudioCapture:
-  allowed`, or `… refused (her window gives the microphone to her own page only)`), written after the answer and
+  allowed`, or `… refused (her window gives the microphone and the camera to her own page only)`), written after the
+  answer and
   never raising into Qt. When the audio hand-over's pre-grant fails, the log says why and her page gets the same
   `audio_error` as on Windows. When the variable still has the switch as the window shows (the person set it, or a
   pywebview that adds it another way), `logs/pet.log` says that the rule does not hold. linux-check's `pet` job asks
@@ -1974,9 +2015,9 @@ envs/brain/bin/python -m pip install -r requirements-dev.txt
 envs/brain/bin/python -B -m pytest tests -k "not live" -p no:cacheprovider -q
 ```
 
-2,580 offline tests (pytest's own count with `-k "not live"`, 2026-12-19, on a Windows install without MekaHime's
-archived corpora: 2,456 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
-the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 2,043 passed and 537
+2,618 offline tests (pytest's own count with `-k "not live"`, 2026-12-23, on a Windows install without MekaHime's
+archived corpora: 2,494 passed and 124 skipped with `requirements-dev.txt`, which brings discord.py so that
+the Discord tests run, as in CI; without discord.py the 413 Discord tests skip, 2,081 passed and 537
 skipped; 95 of the skips are tests that only run on Linux, and one runs only where pywebview is installed, as
 in linux-check's `pet` job; 131 subtests): the output contract and both streaming parsers (parity), prompt
 assembly, memory, the usage
@@ -2014,8 +2055,9 @@ voice server's `Host` rule, its callers, `--host 0.0.0.0` and WebSocket only; `t
 rule, and `--host 0.0.0.0`), their
 pinned snapshot, what is set aside, an offline start that writes nothing, a ledger that cannot be written, and the
 vision service's two kinds of pictures, the camera's and a shared screen's, each with its own frame, change gate,
-prompt and description; `tests/test_vision_fresh.py`: the gateway's eye for each of them, which closes when its
-source goes off), the
+prompt and description, and what never rests on a shared screen; `tests/test_vision_fresh.py`: the gateway's eye for
+each of them, which closes when its source goes off, one window at a time for each, and she herself on the shared
+desktop), the
 helpers' keys that never reach the Tools page (`tests/test_tools_secrets.py`), her self-hosted fonts and how long a
 browser keeps them (`tests/test_ui_fonts.py`), the diagnose zip and a stopped component's reason without what she
 heard, said or was sent (`tests/test_launch_diagnose_words.py`, 100 tests: every log call of `messengers/*.py`
@@ -2092,7 +2134,11 @@ discord.py in the words the service gives for its system). The Share screen butt
 shared screen (its frames and their size, the camera beside it, the browser ending the share, a closed picker, her
 eyes switched off, a share that ends while it starts, a gateway that does not answer, a phone without the
 button). The dock's Desktop pet button is checked beside the expand menu's entry (its place, the same hand-over,
-its two questions above the dock, the focus, a narrow dock, where it is not offered). 134 tests, 2026-12-19.
+its two questions above the dock, the focus, a narrow dock, where it is not offered). The camera and a shared screen
+with her out on the desktop are checked from both windows, each with a stand-in for the other one: they go on, what
+the other one shows is lit and ended from here, a source taken over (4001) or stopped (4002) is let go and said, late
+answers change nothing, what ended with her window is said, and her window makes room for the share picker with her at
+her place (a stand-in for `room()` and `make_room()`). 152 tests, 2026-12-23.
 
 ## 11. Changing her safely
 

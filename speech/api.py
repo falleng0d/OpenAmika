@@ -2221,12 +2221,21 @@ async def stage_background_upload(request: Request, file: UploadFile = File(...)
 # description of the one before. A subscriber gets a screen's frames only when it asked for them
 # (/ws/vlm_feed?sources=camera,screen, as vision/vlm_service.py does): one built to the older contract would take
 # them for the camera's.
+#
+# What she sees does not belong to a page or to her session: whoever sends the pictures, she sees them, in the browser
+# tab as in her desktop window. So the camera and a shared screen go on from the Use page while she stands on the
+# desktop, and her desktop window can start and stop them too. There is one camera and one screen at a time, the one
+# that came last (_vision_clients): she has one description for each, and two pictures would take turns in it. Each
+# window names itself in the address (?by=...), GET /api/vision says whose pictures she sees (camera_by, screen_by),
+# so either window can show that the other one's is on, and POST /api/vision/stop switches it off wherever it is on.
 
 VLM_URL = os.getenv("AMIKA_VLM_URL", "").rstrip("/")   # empty = vision disabled
 VISION_EXPIRE_SEC = 3.0
 VISION_STALE_GRACE_SEC = 2.5       # after a source's pictures start: how long the service's old description is held back
 VISION_FRAMES_EXPIRE_SEC = 6.0     # without a picture of a source for this long she no longer sees through it
 VISION_SOURCES = ("camera", "screen")
+VISION_REPLACED = 4001             # why a client is closed (the page's close codes): another one took its place,
+VISION_STOPPED = 4002              # or it was switched off in her other window
 
 
 class _Eye:
@@ -2289,6 +2298,15 @@ class _Eye:
             self.desc_ts = 0.0
         self.frame_ts = now
 
+    def blind(self) -> None:
+        """What she saw here is over: the last client left, another one takes its place, or it was switched off. The
+        description is dropped, and remembered as stale so that the service's repeat of it is not taken for a new one;
+        the next picture begins a new time of seeing."""
+        self.stale = self.desc or self.stale
+        self.desc = ""
+        self.desc_ts = 0.0
+        self.frame_ts = 0.0
+
     def joined(self) -> None:
         """One client connected. She sees through it from its first picture (frame)."""
         if self.clients <= 0:
@@ -2297,18 +2315,16 @@ class _Eye:
         self.clients += 1
 
     def left(self) -> None:
-        """One client disconnected. With the last one gone she sees nothing there: the description is dropped, and
-        remembered as stale so that the service's repeat of it is not taken at once for a new one when a client
-        returns."""
+        """One client disconnected. With the last one gone she sees nothing there (blind)."""
         self.clients = max(0, self.clients - 1)
         if self.clients == 0:
-            self.stale = self.desc or self.stale
-            self.desc = ""
-            self.desc_ts = 0.0
-            self.frame_ts = 0.0
+            self.blind()
 
 
 _vision_eyes = {source: _Eye() for source in VISION_SOURCES}
+_vision_clients: dict = {}             # source -> (the client whose pictures she sees, the name of its window, and for a
+                                       # shared screen whether it can show her too: _vision_whole_screen)
+_vision_closing: set = set()           # closes on their way (a task that nobody holds may be collected before it ran)
 _vision_her_line: str = ""
 _vision_lang: str = "CHINESE"
 _vlm_subscribers: list = []            # [(WebSocket, asyncio.Queue, the sources whose frames it takes)]
@@ -2332,10 +2348,10 @@ _VISION_SUFFIX_TEMPLATES = {
 _VLM_SCREEN_PROMPT_TEMPLATES = {
     "ENGLISH": ('This picture is the computer screen that someone is sharing with you on a video call. '
                 'Describe what is on the screen in two concise sentences: which app or page is open, and what '
-                'is happening in it. Output only the description itself — no preamble, no restating these '
+                'is happening in it. {her}Output only the description itself — no preamble, no restating these '
                 'instructions. For context, you just said: "{context}"'),
-    "CHINESE": '这张图片是别人在视频通话中向你共享的电脑屏幕。用两句简洁的话描述屏幕上的内容：打开的是什么应用或页面，上面正在发生什么。只输出描述本身，不要开场白，不要复述这段指令。作为上下文参考，你刚才说了："{context}"',
-    "JAPANESE": 'この画像は、ビデオ通話で相手があなたに共有しているパソコンの画面です。画面に映っているものを簡潔に2文で描写してください：開いているアプリやページと、そこで起きていること。描写だけを出力し、前置きやこの指示の復唱はしないでください。文脈として、あなたは先ほどこう言いました：「{context}」',
+    "CHINESE": '这张图片是别人在视频通话中向你共享的电脑屏幕。用两句简洁的话描述屏幕上的内容：打开的是什么应用或页面，上面正在发生什么。{her}只输出描述本身，不要开场白，不要复述这段指令。作为上下文参考，你刚才说了："{context}"',
+    "JAPANESE": 'この画像は、ビデオ通話で相手があなたに共有しているパソコンの画面です。画面に映っているものを簡潔に2文で描写してください：開いているアプリやページと、そこで起きていること。{her}描写だけを出力し、前置きやこの指示の復唱はしないでください。文脈として、あなたは先ほどこう言いました：「{context}」',
 }
 _VISION_SCREEN_SUFFIX_TEMPLATES = {
     "ENGLISH": "（on the screen shared with you, you can see: {desc}）",
@@ -2346,9 +2362,92 @@ _VISION_TEMPLATES = {"camera": (_VLM_PROMPT_TEMPLATES, _VISION_SUFFIX_TEMPLATES)
                      "screen": (_VLM_SCREEN_PROMPT_TEMPLATES, _VISION_SCREEN_SUFFIX_TEMPLATES)}
 
 
+# While she stands on the desktop herself (her desktop window is open), a shared screen can show her too, in front of
+# the person's windows. Her eyes then take her for a stranger ("a character from a game or anime on the right side"),
+# and one of their two sentences goes to her. So the screen's prompt asks them to leave her out, which a small model
+# does most of the time, and the turn says that the figure can be she herself, which holds when it does not. Only for
+# pictures that can show her (_vision_shows_her): the characters of a shared game window are not she.
+_VISION_ON_DESKTOP = {
+    "ENGLISH": ("Ignore the anime character standing at the edge of the screen, that is only you. ",
+                "（you stand on that desktop yourself, a small figure in front of its windows: when a character "
+                "standing at the edge of the screen is mentioned here, that is you）"),
+    "CHINESE": ("忽略站在屏幕边上的动漫小人（那只是你自己），不要描述它。",
+                "（你自己也以小小的桌面形象站在那个桌面上、窗口的前面：这里若提到屏幕边上站着一个动漫角色，那就是你）"),
+    "JAPANESE": ("画面の端に立っている小さなアニメのキャラクターは無視してください（それはあなた自身です）。",
+                 "（あなた自身も小さな姿でそのデスクトップの上、ウィンドウの手前に立っています：画面の端に立つアニメのキャラクターが"
+                 "ここに出てきたら、それはあなたです）"),
+}
+_vision_desktop = (0.0, False)         # when it was asked last (time.monotonic), and the answer
+_vision_told_her = False               # what her eyes were told last: the shared screen can show her
+
+
+def _vision_on_desktop() -> bool:
+    """Her desktop window is open on this PC (asked at most every 2 seconds: a turn and every prompt ask it)."""
+    global _vision_desktop
+    now = time.monotonic()
+    if _vision_desktop[0] <= 0.0 or now - _vision_desktop[0] > 2.0:
+        _vision_desktop = (now, bool(pet_window.supported() and pet_window.running()))
+    return _vision_desktop[1]
+
+
+def _vision_whole_screen(ws) -> bool:
+    """A client that shares a screen of this PC as a whole: she is in these pictures when she stands there. A single
+    window or tab (?surface=, the browser's displaySurface) never shows her, and neither does another PC's screen.
+    Firefox does not say what was shared: it can be a whole screen."""
+    return (ws.query_params.get("surface") not in ("window", "browser")
+            and pet_window.is_local(getattr(ws.client, "host", None), ws.headers))
+
+
+def _vision_shows_her() -> bool:
+    """The shared screen can show her too: her desktop window is open, and a whole screen of this PC is shared."""
+    client = _vision_clients.get("screen")
+    return client is not None and client[2] and _vision_on_desktop()
+
+
+def _vision_desktop_changed():
+    """Her desktop window has just opened or closed: her eyes hear it with a new prompt, not with the next sentence."""
+    global _vision_desktop
+    _vision_desktop = (0.0, False)
+    if VLM_URL:
+        _vision_broadcast_prompt()
+
+
 def _vision_source(value) -> str:
     """The source a /ws/camera client names in its address (?source=screen); the camera without a name it knows."""
     return value if value in VISION_SOURCES else "camera"
+
+
+def _vision_window(value) -> str:
+    """The name a /ws/camera client gives its window (?by=..., a few letters its page made up), or "" without one."""
+    value = str(value or "")
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value) else ""
+
+
+def _vision_shows(source: str, ws) -> bool:
+    """This client's pictures of the source are the ones she sees (no other took its place, nobody switched it off)."""
+    return source in _vision_clients and _vision_clients[source][0] is ws
+
+
+def _vision_close(ws, code: int, reason: str) -> None:
+    """Close a client in the background: a browser answers a close when it can, and nobody has to wait for that."""
+    async def close():
+        try:
+            await ws.close(code=code, reason=reason)
+        except Exception:                          # it has gone by itself
+            pass
+    task = asyncio.get_running_loop().create_task(close())
+    _vision_closing.add(task)
+    task.add_done_callback(_vision_closing.discard)
+
+
+def _vision_take_over(source: str, ws) -> None:
+    """The client that has just connected shows her this source from now on. The one before it is closed, and its page
+    says so; the first picture of the new one starts the source afresh."""
+    before = _vision_clients.get(source)
+    _vision_clients[source] = (ws, _vision_window(ws.query_params.get("by")), _vision_whole_screen(ws))
+    if before is not None:
+        _vision_eyes[source].blind()
+        _vision_close(before[0], VISION_REPLACED, "another window shows her this now")
 
 
 def _vision_feed_sources(value) -> frozenset:
@@ -2377,6 +2476,8 @@ def vision_suffix_for(text: str) -> str:
         desc = _vision_eyes[source].fresh()
         if desc:
             suffix += _VISION_TEMPLATES[source][1][lang].format(desc=desc)
+            if source == "screen" and _vision_shows_her():
+                suffix += _VISION_ON_DESKTOP[lang][1]
     return suffix
 
 
@@ -2384,13 +2485,17 @@ def _build_vlm_prompt(source: str = "camera") -> str:
     templates = _VISION_TEMPLATES[source][0]
     lang = _vision_lang if _vision_lang in templates else "CHINESE"
     context = _vision_her_line or "(nothing yet)"
+    if source == "screen":             # {her}: a word about herself, while she can be in the picture
+        return templates[lang].format(context=context, her=_VISION_ON_DESKTOP[lang][0] if _vision_shows_her() else "")
     return templates[lang].format(context=context)
 
 
 def _vision_prompt_message() -> str:
-    # "prompt" is the camera's (the TravelProp contract); "prompts" names the prompt of every other source
+    # "prompt" is the camera's (the TravelProp contract); "prompts" names the prompt of every other source, "with_her"
+    # the sources whose pictures can show her: what moves there all the time is she (vision/vlm_service.py GATES)
     return json.dumps({"type": "prompt_update", "prompt": _build_vlm_prompt(), "language": _vision_lang,
-                       "prompts": {source: _build_vlm_prompt(source) for source in VISION_SOURCES if source != "camera"}},
+                       "prompts": {source: _build_vlm_prompt(source) for source in VISION_SOURCES if source != "camera"},
+                       "with_her": ["screen"] if _vision_shows_her() else []},
                       ensure_ascii=False)
 
 
@@ -2410,6 +2515,8 @@ def _vision_queue_put(q, item):
 
 
 def _vision_broadcast_prompt():
+    global _vision_told_her
+    _vision_told_her = _vision_shows_her()
     msg = _vision_prompt_message()
     for _ws, q, _sources in list(_vlm_subscribers):
         _vision_queue_put(q, msg)
@@ -2452,6 +2559,8 @@ async def _vision_poll_loop():
                             _vision_eyes["screen"].take(str(data.get("screen") or "").strip())
                     except Exception:
                         pass
+                    if _vision_shows_her() != _vision_told_her:      # her window was opened or closed out there
+                        _vision_broadcast_prompt()
                     await asyncio.sleep(0.7)
         except Exception:
             await asyncio.sleep(2.0)
@@ -2467,12 +2576,17 @@ def _ensure_vision_poller():
 async def ws_camera(ws: WebSocket):
     """Browser frames in (binary JPEG), fanned out to /ws/vlm_feed subscribers: the camera's, or with ?source=screen
     the frames of a screen the person shares. Each source has its own eye (_Eye), which is open only while its
-    frames go on to a subscriber that takes them."""
+    frames go on to a subscriber that takes them. One client shows her a source at a time, the newest: the one before
+    is closed (_vision_take_over). ?by= names the window it runs in, for the person's other window, and ?surface= says
+    what is shared (_vision_whole_screen)."""
     source = _vision_source(ws.query_params.get("source"))
     eye = _vision_eyes[source]
     await ws.accept()
     _ensure_vision_poller()
     eye.joined()
+    _vision_take_over(source, ws)
+    if source == "screen":
+        _vision_broadcast_prompt()                 # she may be in these pictures herself: her eyes hear it first
     logger.info(f"[vision] {source} client connected")
     try:
         while True:
@@ -2480,7 +2594,7 @@ async def ws_camera(ws: WebSocket):
             if msg.get("type") == "websocket.disconnect":
                 break
             frame = msg.get("bytes")
-            if frame:
+            if frame and _vision_shows(source, ws):
                 # the first picture of a time of seeing says so (also after a gap, and until a subscriber hears it)
                 name = _vision_frame_name(source, eye.starting())
                 item = frame if name is None else (name, frame)
@@ -2496,6 +2610,9 @@ async def ws_camera(ws: WebSocket):
     except Exception as error:
         logger.debug(f"[vision] {source} ws error: {error}")
     finally:
+        if _vision_shows(source, ws):
+            del _vision_clients[source]
+            eye.blind()                            # also while a client that lost its place has not gone yet
         eye.left()
         logger.info(f"[vision] {source} client disconnected")
 
@@ -2540,11 +2657,32 @@ async def ws_vlm_feed(ws: WebSocket):
         logger.info(f"[vision] vlm subscriber disconnected ({len(_vlm_subscribers)})")
 
 
+@app.post("/api/vision/stop")
+async def vision_stop(request: Request):
+    """Switch the camera or a shared screen off, wherever it is on: {"source": "camera" | "screen"}. The Use page and
+    her desktop window each show what the other one shows her, and can end it. She is blind there at once; the window
+    that sent the pictures is told (VISION_STOPPED) and lets go of its camera or its share. stopped: it was on."""
+    _stage_require_same_origin(request, "Use the OpenAmika page for this action.")
+    if request.headers.get("x-build-f-action") != "stop-sharing":
+        raise HTTPException(status_code=403, detail="Use the OpenAmika page for this action.")
+    source = (await _pet_json(request)).get("source")
+    if source not in VISION_SOURCES:
+        raise HTTPException(status_code=400, detail="source must be camera or screen.")
+    client = _vision_clients.pop(source, None)
+    if client is not None:
+        _vision_eyes[source].blind()
+        _vision_close(client[0], VISION_STOPPED, "switched off in her other window")
+        logger.info(f"[vision] {source} switched off from another window")
+    return {"ok": True, "source": source, "stopped": client is not None}
+
+
 @app.get("/api/vision")
-async def vision_status():
+async def vision_status(brief: bool = False):
+    """What she sees and through what. brief: without asking the vision service how it is (her two windows ask every
+    few seconds what the other one shows)."""
     _ensure_vision_poller()
     service = None
-    if VLM_URL:
+    if VLM_URL and not brief:
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
                 async with client.get(f"{VLM_URL}/api/health") as resp:
@@ -2562,8 +2700,10 @@ async def vision_status():
         "last_description": camera.desc,
         "description_age_s": round(age, 1) if age is not None else None,
         "camera_clients": camera.clients,
+        "camera_by": (_vision_clients.get("camera") or (None, None))[1],     # its window ("": it gave no name)
         "screen_description": screen.fresh(),       # what she sees on a shared screen now ("" while none is shared)
         "screen_clients": screen.clients,
+        "screen_by": (_vision_clients.get("screen") or (None, None))[1],     # None: no window shows her this
         "subscribers": len(_vlm_subscribers),
         "her_line": _vision_her_line,
         "language": _vision_lang,
@@ -5085,8 +5225,9 @@ async def pet_state(request: Request):
 
 @app.post("/api/pet/open")
 async def pet_open(request: Request):
-    """Open her desktop window with the page's power, mic, voice_output and audio selections.
-    The page has closed its own dialog socket first; her window takes over the same settings."""
+    """Open her desktop window with the page's power, mic, voice_output and audio selections, and the name of the camera
+    picked there. The page has closed its own dialog socket first; her window takes over the same settings. A camera
+    or a screen that is on stays on where it is: she sees it in her desktop window as well."""
     global _pet_busy
     _pet_guard(request, "open-pet")
     payload = await _pet_json(request)
@@ -5094,6 +5235,9 @@ async def pet_open(request: Request):
     voice_output = payload.get("voice_output")
     if "voice_output" in payload and not isinstance(voice_output, bool):
         raise HTTPException(status_code=400, detail="Voice output must be a boolean.")
+    camera = payload.get("camera")
+    if camera is not None and (not isinstance(camera, str) or len(camera) > 256):
+        raise HTTPException(status_code=400, detail="The camera must be a name.")
     audio = payload.get("audio")
     if audio is not None and (not isinstance(audio, dict) or set(audio) != {"mic", "speaker"}
                               or any(not isinstance(v, str) or len(v) > 256 for v in audio.values())):
@@ -5119,9 +5263,12 @@ async def pet_open(request: Request):
             options["voice_output"] = voice_output
         if audio is not None:
             options["audio"] = audio
+        if camera is not None:
+            options["camera"] = camera
         return await asyncio.to_thread(pet_window.start, base, **options)
     finally:
         _pet_busy = False
+        _vision_desktop_changed()
 
 
 @app.post("/api/pet/close")
@@ -5142,6 +5289,7 @@ async def pet_close(request: Request):
         return {**result, "had_session": had_session}
     finally:
         _pet_busy = False
+        _vision_desktop_changed()
 
 
 @app.post("/api/pet/install")

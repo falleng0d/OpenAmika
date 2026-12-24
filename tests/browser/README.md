@@ -32,6 +32,11 @@ page cover a saved device that it cannot name, and where focus rests while she i
 The dock's Desktop pet button is checked beside the expand menu's entry: its place next to
 Share screen, the same hand-over, its two questions above the dock with the focus back on
 the button, and that it is not offered on another device or in her desktop window.
+The checks of the camera, a shared screen and her desktop window together cover both
+windows: what stays on when she moves out and back, what each window shows of the other
+one and switches off there, a takeover, the camera that goes with her by its name, the
+room her window makes for the share picker (the test window really changes its size), and
+her window on Linux, which has no picker.
 
 The Setup page check (`setup-page.test.cjs`) presses the voice map's Reset and Save and checks
 what the page says when the gateway does it, refuses it, or does not answer.

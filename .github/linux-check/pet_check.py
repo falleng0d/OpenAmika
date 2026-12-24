@@ -20,7 +20,7 @@ Checks, each a row of <out>/summary.md (its screenshots and logs are in <out> to
   decorations (_MOTIF_WM_HINTS), a 32-bit visual, see-through with a compositor and not without one (screenshots; and
   pet.log names the missing compositor), her wheel zoom around her feet, dragging her (start_move: the window manager
   moves the window) and her position kept where the drag left her
-- her microphone: granted to her own page, refused to another origin, and the camera refused to both
+- her microphone and the camera: granted to her own page, both refused to another origin
   (Chromium's fake capture devices; the switch that makes Chromium grant every request by itself is kept out,
   pet.keep_media_requests_asked): what the page got (a stream, or the DOMException's name and message) and what her
   window's rule answered (pet.permission_line's line in pet.log), and navigator.permissions afterwards
@@ -965,9 +965,10 @@ def close_window(label, proc=None):
 
 
 def media_rows(name, value, rule, wanted):
-    """A row of the microphone rule: `wanted` 'allowed' (a stream, and her window's rule allowed it) or 'refused' (no
-    stream, and her rule refused it). The DOMException alone cannot say who refused: Qt WebEngine may report its
-    embedder's refusal as another error than NotAllowedError, and a device that did not start rejects as well."""
+    """A row of the rule for the microphone and the camera: `wanted` 'allowed' (a stream, and her window's rule
+    allowed it) or 'refused' (no stream, and her rule refused it). The DOMException alone cannot say who refused: Qt
+    WebEngine may report its embedder's refusal as another error than NotAllowedError, and a device that did not start
+    rejects as well."""
     page_ok = got_stream(value) if wanted == 'allowed' else answered_without(value)
     check(name, page_ok and rule == wanted,
           f'{media_answer(value) if value is not None else "no answer"}; her rule: {rule or "not asked (pet.log)"}')
@@ -1004,9 +1005,8 @@ def the_window(base):
     said = log_since(OPENED['log'])                      # pet.py writes its rule's answer before the page hears it
     media_rows("her own page gets the microphone (Chromium's fake capture device), and her window's rule allowed it "
                '(pet.log)', mic[-1]['value'] if mic else None, rule_said(said, base, 'MediaAudioCapture'), 'allowed')
-    media_rows("her own page is refused the camera (the rule: the microphone only): no stream, and her window's rule "
-               'refused it (pet.log)', camera[-1]['value'] if camera else None,
-               rule_said(said, base, 'MediaVideoCapture'), 'refused')
+    media_rows("her own page gets the camera (Chromium's fake capture device), and her window's rule allowed it "
+               '(pet.log)', camera[-1]['value'] if camera else None, rule_said(said, base, 'MediaVideoCapture'), 'allowed')
     fact('navigator.permissions on her page afterwards', seen[-1]['value'] if seen else 'no answer')
     cache = STATE_DIR / 'webview' / 'http-cache'
     files = wait_for(lambda: [p for p in cache.rglob('*') if p.is_file()] if cache.is_dir() else [], 15)
@@ -1174,7 +1174,7 @@ def without_runtime_dir(base):
     kept = permission_files()
     check('her rule is asked every time: this second window on the same profile folder asks it again for the '
           'microphone and the camera (its own lines in pet.log), and Qt keeps no answer in that folder (no file about '
-          'permissions under logs/pet-window/webview)', asked == ('allowed', 'refused') and not kept,
+          'permissions under logs/pet-window/webview)', asked == ('allowed', 'allowed') and not kept,
           f'microphone: {asked[0] or "not asked"}, camera: {asked[1] or "not asked"}; {profile_folder()}')
     check('that folder is 0700 too', oct(folder.lstat().st_mode & 0o777) == '0o700')
     second = run(PY, ROOT / 'pet.py', '--url', base, timeout=90, cwd=ROOT)
